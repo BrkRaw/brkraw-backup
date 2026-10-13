@@ -9,7 +9,7 @@ description = "Backup/archive CLI plugin for brkraw."
 readme = "README.md"
 requires-python = ">=3.8"
 authors = [{name = "BrkRaw"}]
-dependencies = ["brkraw"]
+dependencies = ["brkraw>=0.6.1rc2,<0.7"]
 classifiers = [
   "Programming Language :: Python :: 3",
   "Operating System :: OS Independent",
