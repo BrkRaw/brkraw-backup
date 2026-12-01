@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import argparse
-import dataclasses
+import copy
+import functools
 import logging
 import sys
 import time
@@ -11,20 +12,21 @@ from typing import Callable, Dict, List, Optional, TextIO, Any, Tuple, cast
 
 from brkraw.core import config as config_core
 
-from . import __version__, actions, layout
+from . import __version__, actions, layout, model
 from .core import (
     DEFAULT_REGISTRY_NAME,
+    build_rows,
+    format_time,
     load_registry,
     load_legacy_cache,
     migrate_legacy_cache_to_registry,
-    render_scan_table,
+    read_registry_json,
+    render_status_table,
     save_registry,
     scan_datasets,
-    set_entry_fields,
-    snapshots_from_registry,
     update_registry,
-    verify_label,
 )
+from .fingerprint import raw_fingerprint
 from .verify import LEVELS, verify_archive
 
 logger = logging.getLogger("brkraw")
@@ -314,11 +316,13 @@ def _add_migrate_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--dry-run", action="store_true", help="Show what would be migrated; write nothing.")
 
 
-def _recorder(registry: dict, registry_path: Path, *, dry_run: bool) -> Callable[[str, Dict[str, Any]], None]:
-    def record(key: str, fields: Dict[str, Any]) -> None:
+def _recorder(
+    registry: dict, registry_path: Path, *, dry_run: bool
+) -> Callable[[str, Callable[[Dict[str, Any]], None]], None]:
+    def record(key: str, update: Callable[[Dict[str, Any]], None]) -> None:
         if dry_run:
             return
-        set_entry_fields(registry, key, fields)
+        update(model.ensure_entry(registry, key))
         save_registry(registry_path, registry)
 
     return record
@@ -373,18 +377,21 @@ def cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
-def _expand_status_tokens(tokens: set) -> set:
-    expanded = set()
-    for token in tokens:
-        if token in {"TODO", "NEED_BACKUP"}:
-            expanded.add("MISSING")
-        elif token == "ARCHIVED":
-            expanded.update({"ARCHIVED", "RAW_REMOVED"})
-        else:
-            expanded.add(token)
-    return expanded
+def _guard(fn: Callable[[argparse.Namespace], int]) -> Callable[[argparse.Namespace], int]:
+    """A registry this version cannot use stops the command before anything changes."""
+
+    @functools.wraps(fn)
+    def wrapper(args: argparse.Namespace) -> int:
+        try:
+            return fn(args)
+        except model.RegistryError as exc:
+            logger.error("%s. Nothing was changed.", exc)
+            return 2
+
+    return wrapper
 
 
+@_guard
 def cmd_status(args: argparse.Namespace) -> int:
     _banner()
     try:
@@ -392,6 +399,14 @@ def cmd_status(args: argparse.Namespace) -> int:
     except ValueError as exc:
         logger.error("%s", exc)
         return 2
+    wanted_next: Optional[List[str]] = None
+    if args.status:
+        wanted_next, problems = model.parse_status_filter(args.status)
+        if problems or not wanted_next:
+            for p in problems or ["no status given"]:
+                logger.error("--status: %s", p)
+            logger.error("Valid --status values (what to do next): %s", ", ".join(model.NEXT_TOKENS))
+            return 2
     registry_path = archive_root / args.registry
     registry = load_registry(registry_path)
 
@@ -401,58 +416,46 @@ def cmd_status(args: argparse.Namespace) -> int:
         reporter, done = _make_progress(args)
         snapshots = scan_datasets(raw_root, archive_root, reporter=reporter)
         done()
+        # --dry-run shows the scan but writes nothing: work on a copy.
+        registry = update_registry(
+            copy.deepcopy(registry) if args.dry_run else registry, snapshots,
+            raw_root=raw_root, archive_root=archive_root,
+        )
         if not args.dry_run:
-            registry = update_registry(registry, snapshots, raw_root=raw_root, archive_root=archive_root)
             save_registry(registry_path, registry)
-    else:
-        snapshots = snapshots_from_registry(registry)
-        # Unfinished repair/remove work is read live, so it shows even without --scan.
-        journals = layout.list_journals(archive_root)
-        by_key = {s.key: s for s in snapshots}
-        for key, j in journals.items():
-            tag = "unfinished:%s:%s" % (j.get("op"), j.get("step"))
-            snap = by_key.get(key)
-            if snap is None:
-                snap = snapshots_from_registry({"datasets": {key: {"key": key}}})[0]
-            issues = tuple(i for i in snap.issues if not i.startswith("unfinished:")) + (tag,)
-            by_key[key] = dataclasses.replace(snap, issues=issues, status="UNFINISHED")
-        snapshots = [by_key[k] for k in sorted(by_key)]
-        if not snapshots:
-            logger.info("Registry is empty: %s (run `brkraw backup status --scan`).", registry_path)
-            return 0
 
-    datasets = registry.get("datasets", {}) if isinstance(registry.get("datasets"), dict) else {}
+    # Unfinished repair/remove work and partial files are read live, so they show without --scan.
+    rows = build_rows(registry, layout.list_journals(archive_root), layout.partial_files(archive_root))
+    if not rows and not args.scan:
+        logger.info("Registry is empty: %s (run `brkraw backup status --scan`).", registry_path)
+        return 0
+
     if args.keys:
         wanted = set(args.keys)
-        unknown = sorted(wanted - {s.key for s in snapshots})
-        for k in unknown:
+        for k in sorted(wanted - {r.key for r in rows}):
             logger.warning("%s: not found", k)
-        snapshots = [s for s in snapshots if s.key in wanted]
+        rows = [r for r in rows if r.key in wanted]
     if args.issues:
-        snapshots = [
-            s for s in snapshots
-            if s.status not in {"OK", "ARCHIVED"} or verify_label(datasets.get(s.key)).endswith(":FAIL")
-        ]
-        if not snapshots:
+        rows = [r for r in rows if r.state.next_token in ("FIX", "LOST")]
+        if not rows:
             logger.info("No issues found.")
             return 0
-    if args.status:
-        include = _expand_status_tokens({t.strip().upper() for t in args.status.split(",") if t.strip()})
-        snapshots = [s for s in snapshots if s.status.upper() in include]
+    if wanted_next is not None:
+        rows = [r for r in rows if r.state.next_token in wanted_next]
 
     width = _effective_print_width(root=args.root)
-    logger.info(
-        "%s",
-        render_scan_table(
-            snapshots,
-            max_width=width,
-            registry=registry,
-            show_issue_details=bool(args.issues) or logger.isEnabledFor(logging.DEBUG),
-        ),
+    table = render_status_table(
+        rows,
+        max_width=width,
+        show_issue_details=bool(args.issues) or logger.isEnabledFor(logging.DEBUG),
     )
+    scanned = registry.get("last_scan")
+    as_of = format_time(scanned, with_time=True) if scanned else "never scanned"
+    logger.info("as of %s\n%s", as_of, table)
     return 0
 
 
+@_guard
 def cmd_create(args: argparse.Namespace) -> int:
     _banner()
     try:
@@ -470,7 +473,7 @@ def cmd_create(args: argparse.Namespace) -> int:
     else:
         targets = actions.plan_create_all(raw_root, archive_root)
     if not targets:
-        logger.info("Nothing to create: every raw folder already has an archive.")
+        logger.info("Nothing to create: every raw dataset already has an archive.")
         return 0
 
     registry_path = archive_root / args.registry
@@ -480,7 +483,9 @@ def cmd_create(args: argparse.Namespace) -> int:
     reporter, done = _make_progress(args)
     for t in targets:
         res = actions.create_one(t, archive_root, record, dry_run=args.dry_run, reporter=reporter)
-        if res.ok:
+        if res.ok and t.skip == actions.NOT_A_DATASET:
+            logger.warning("%s: skipped, %s", t.key, t.skip)
+        elif res.ok:
             logger.info("%s: %s", t.key, res.message)
         else:
             failed += 1
@@ -491,6 +496,7 @@ def cmd_create(args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
+@_guard
 def cmd_verify(args: argparse.Namespace) -> int:
     _banner()
     needs_raw = args.level in ("list", "content")
@@ -562,12 +568,25 @@ def cmd_verify(args: argparse.Namespace) -> int:
     registry = load_registry(registry_path)
     failed = 0
     for label, path, raw in jobs:
+        fp = None
+        if args.level == "content" and raw is not None:
+            try:
+                fp = raw_fingerprint(raw)   # taken before the check; stored with it
+            except OSError:
+                fp = None
         res = verify_archive(path, raw, level=args.level)
         _log_verify(label, res)
         if not res.ok:
             failed += 1
         if not args.dry_run and label in arcs:
-            set_entry_fields(registry, label, {"verify": res.as_record(path)})
+            now = layout.utcnow()
+            entry = model.ensure_entry(registry, label)
+            model.observe_archive(entry, [str(p.resolve(strict=False)) for p in arcs[label]], now=now)
+            if fp is not None and raw is not None:
+                model.observe_raw(entry, str(raw.resolve(strict=False)), fingerprint=fp, now=now)
+            model.record_check(
+                entry, res.as_record(path.resolve(strict=False), raw_fingerprint=fp.value if fp else None)
+            )
     if not args.dry_run and jobs:
         save_registry(registry_path, registry)
     return 1 if failed else 0
@@ -621,18 +640,21 @@ def _run_changes(args: argparse.Namespace, op: str) -> int:
     return 0
 
 
+@_guard
 def cmd_repair(args: argparse.Namespace) -> int:
     return _run_changes(args, "repair")
 
 
+@_guard
 def cmd_remove(args: argparse.Namespace) -> int:
     return _run_changes(args, "remove")
 
 
+@_guard
 def cmd_purge(args: argparse.Namespace) -> int:
     _banner()
     try:
-        _, archive_root = _paths(args, need_raw=False)
+        raw_root, archive_root = _paths(args, need_raw=False)
     except ValueError as exc:
         logger.error("%s", exc)
         return 2
@@ -641,22 +663,44 @@ def cmd_purge(args: argparse.Namespace) -> int:
     except actions.TargetError as exc:
         return _report_problems(exc.problems)
 
+    # The trash copy is the LAST COPY when the KEY has neither a raw folder nor a live archive.
+    # Without a known raw folder we cannot tell, so that counts as no raw folder (the safe side).
+    raws = layout.raw_candidates(raw_root) if raw_root is not None else {}
+    others = layout.raw_non_datasets(raw_root) if raw_root is not None else {}
+    live = layout.archive_candidates(archive_root)
+    last = [t.key for t in targets if t.key not in raws and t.key not in others and not live.get(t.key)]
     total = 0
     for t in targets:
         for gen in t.generations:
             size = actions.tree_bytes(gen)
             total += size
-            logger.info("%s: %s (%d bytes)", t.key, gen, size)
+            logger.info("%s: %s (%d bytes)%s", t.key, gen, size,
+                        "  LAST COPY (no raw folder, no archive)" if t.key in last else "")
     logger.info("Total: %d trash generation(s), %d bytes.", sum(len(t.generations) for t in targets), total)
     if args.dry_run:
         logger.info("Dry run: nothing deleted.")
         return 0
+    if last and args.yes and not getattr(args, "last_copy", False):
+        logger.error(
+            "LAST COPY: %s has no raw folder and no archive; its trash copy is the only copy. "
+            "--yes is not enough: pass --last-copy as well, or run in a terminal and type the KEY. Nothing deleted.",
+            ", ".join(last),
+        )
+        return 2
     if not args.yes:
         if not sys.stdin.isatty():
             logger.error("Permanent delete needs confirmation: pass --yes or run in a terminal. Nothing deleted.")
             return 2
         try:
-            answer = input("Type 'yes' to delete these permanently: ").strip()
+            for key in last:
+                typed = input("LAST COPY of %s. Type the KEY (%s) to delete it permanently: " % (key, key)).strip()
+                if typed != key:
+                    logger.info("Cancelled; nothing deleted.")
+                    return 2
+            if len(last) < len(targets):
+                answer = input("Type 'yes' to delete these permanently: ").strip()
+            else:
+                answer = "yes"
         except (EOFError, KeyboardInterrupt):
             answer = ""
         if answer != "yes":
@@ -680,8 +724,77 @@ def cmd_purge(args: argparse.Namespace) -> int:
     return 0
 
 
+def _unfinished_work(archive_root: Path) -> List[str]:
+    """Why a registry conversion must wait: unfinished journals and partial files, one text each."""
+    out: List[str] = []
+    for key, j in layout.list_journals(archive_root).items():
+        out.append("%s: unfinished %s (step %s); finish it first" % (key, j.get("op"), j.get("step")))
+    for key, path in layout.partial_files(archive_root).items():
+        out.append("%s: partial file %s; remove or finish it first" % (key, path.name))
+    return out
+
+
+def _v2_preview(old: Dict[str, Any], new: Dict[str, Any]) -> str:
+    old_rows = old.get("datasets") if isinstance(old.get("datasets"), dict) else {}
+    lines = ["%-30s %-12s %-12s -> %-12s %-12s %s" % ("KEY", "OLD_STATUS", "OLD_VERIFY", "WHERE", "PROOF", "NEXT")]
+    counts: Dict[str, int] = {}
+    for key in sorted(new.get("datasets", {})):
+        entry = new["datasets"][key]
+        old_entry = old_rows.get(key)
+        old_status = str(old_entry.get("status", "-")) if isinstance(old_entry, dict) else "-"
+        state = model.row_state(entry, model.live_issues([str(i) for i in entry.get("issues", [])], None, False))
+        counts[state.next_token] = counts.get(state.next_token, 0) + 1
+        lines.append("%-30s %-12s %-12s -> %-12s %-12s %s" % (
+            key[:30], old_status, model.v1_verify_label(old_entry), state.where, state.proof, state.next))
+    summary = ", ".join("%s=%d" % (t, counts[t]) for t in model.NEXT_TOKENS if t in counts) or "none"
+    lines.append("%d KEY(s); NEXT: %s" % (len(new.get("datasets", {})), summary))
+    return "\n".join(lines)
+
+
+def _migrate_to_v2(args: argparse.Namespace) -> int:
+    try:
+        _, archive_root = _resolve_paths(args, need_raw=False, need_archive=True)
+        _check_write_places(args, None, archive_root)
+    except ValueError as exc:
+        logger.error("%s", exc)
+        return 2
+    registry_path = archive_root / args.registry
+    waiting = _unfinished_work(archive_root)
+    if waiting:
+        for text in waiting:
+            logger.error("%s", text)
+        return _report_problems_none()
+    if not registry_path.exists():
+        logger.info("No registry at %s; nothing to convert.", registry_path)
+        return 0
+    try:
+        _, old = read_registry_json(registry_path)
+    except (OSError, ValueError) as exc:
+        logger.error("Registry unreadable (%s): %s. Nothing was changed.", registry_path, exc)
+        return 2
+    if model.registry_version(old) == model.REGISTRY_VERSION:
+        logger.info("Registry is already version 2; nothing changed.")
+        return 0
+    new = model.convert_v1_to_v2(old)
+    logger.info("%s", _v2_preview(old, new))
+    if args.dry_run:
+        logger.info("Dry run: registry not written.")
+        return 0
+    save_registry(registry_path, new)
+    logger.info("Registry converted to version 2: %s (the version 1 file was kept next to it).", registry_path)
+    return 0
+
+
+def _report_problems_none() -> int:
+    logger.error("Nothing was changed.")
+    return 2
+
+
+@_guard
 def cmd_migrate(args: argparse.Namespace) -> int:
     _banner()
+    if getattr(args, "to_v2", False):
+        return _migrate_to_v2(args)
     try:
         raw_root, archive_root = _resolve_paths(args, need_raw=not bool(args.no_scan), need_archive=True)
         _check_write_places(args, None if args.no_scan else raw_root, archive_root)
@@ -738,10 +851,9 @@ def cmd_migrate(args: argparse.Namespace) -> int:
         width = _effective_print_width(root=args.root)
         logger.info(
             "%s",
-            render_scan_table(
-                snapshots,
+            render_status_table(
+                build_rows(registry, layout.list_journals(archive_root), layout.partial_files(archive_root)),
                 max_width=width,
-                registry=registry,
                 show_issue_details=logger.isEnabledFor(logging.DEBUG),
             ),
         )
@@ -770,7 +882,8 @@ _BACKUP_DESCRIPTION = """\
 Archive raw ParaVision study folders as zip files and keep them verified.
 
 main commands:
-  status    show the recorded state (--scan looks again, --issues shows problems only)
+  status    show where each dataset is, what the archive was proven to hold and what to do next
+            (--scan looks again, --issues shows what needs a fix)
   create    make archives for raw folders that have none (never touches an existing archive)
   verify    check archives: --level list | crc (default) | content
   repair    rebuild one archive from raw, keeping the old one in the trash
@@ -778,7 +891,7 @@ main commands:
   purge     permanently delete trash copies (asks for confirmation)
   init      save the raw and archive folders in brkraw's config
 
-advanced: migrate (import a 0.3.x cache), about (versions and paths)
+advanced: migrate (--to-v2 converts the registry; or import a 0.3.x cache), about (versions and paths)
 
 brkraw-backup never deletes raw folders.
 """
@@ -797,8 +910,8 @@ def register(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[na
     st.add_argument("keys", nargs="*", metavar="KEY", help="Only these datasets.")
     _add_path_args(st)
     st.add_argument("--scan", action="store_true", help="Look at the raw and archive folders again and update the registry.")
-    st.add_argument("--issues", action="store_true", help="Show only datasets with a problem (and the problem).")
-    st.add_argument("--status", help="Filter by status (comma-separated), e.g. OK,ARCHIVED,TODO,UNFINISHED.")
+    st.add_argument("--issues", action="store_true", help="Show only datasets with NEXT = FIX or LOST (and the problem).")
+    st.add_argument("--status", help="Filter by what to do next (comma-separated): %s." % ", ".join(model.NEXT_TOKENS))
     st.set_defaults(func=cmd_status, parser=st)
 
     cr = sub.add_parser("create", help="Create archives for raw folders without one (never changes an existing archive).")
@@ -831,6 +944,8 @@ def register(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[na
     pg = sub.add_parser("purge", help="Permanently delete trash copies of the named keys.")
     pg.add_argument("keys", nargs="*", metavar="KEY", help="Keys whose trash copies to delete (at least one).")
     pg.add_argument("--yes", action="store_true", help="Do not ask for confirmation.")
+    pg.add_argument("--last-copy", action="store_true",
+                    help="With --yes: also delete a trash copy that is the last copy (no raw folder, no archive).")
     _add_path_args(pg)
     pg.set_defaults(func=cmd_purge, parser=pg)
 
@@ -838,8 +953,15 @@ def register(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[na
     _add_init_args(init_p)
     init_p.set_defaults(func=cmd_init, parser=init_p)
 
-    mig_p = sub.add_parser("migrate", help="(advanced) Migrate a legacy .brk-backup_cache into the JSON registry.")
+    mig_p = sub.add_parser(
+        "migrate",
+        help="(advanced) Convert the registry to version 2 (--to-v2), or import a legacy .brk-backup_cache.",
+    )
     _add_migrate_args(mig_p)
+    mig_p.add_argument(
+        "--to-v2", dest="to_v2", action="store_true",
+        help="Convert a version 1 registry to version 2 now (--dry-run previews it per KEY; the old file is kept).",
+    )
     mig_p.add_argument(
         "--old-cache",
         default=".brk-backup_cache",

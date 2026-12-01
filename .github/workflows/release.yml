@@ -1,0 +1,69 @@
+name: Create Release
+
+# Releases come only from main: check_release_ref.py refuses a tag that is not on origin/main.
+# Started only by Release On Merge (after it tags a labeled release PR's merge
+# commit) or by hand. There is deliberately no tag-push trigger: a tag pushed
+# by mistake (for example a fork-only tag sent with --tags) must not release.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to release, the package version without v (e.g. 0.6.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  release:
+    if: ${{ github.repository == 'BrkRaw/brkraw-backup' }}
+    runs-on: ubuntu-22.04
+    outputs:
+      prerelease: ${{ steps.prerelease.outputs.value }}
+      tag: ${{ steps.tag.outputs.value }}
+    steps:
+      - name: Resolve tag
+        id: tag
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "value=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.tag.outputs.value }}
+          fetch-depth: 0
+      - name: Check release comes from main
+        env:
+          TAG: ${{ steps.tag.outputs.value }}
+        run: python3 scripts/check_release_ref.py --tag "$TAG" --main-ref origin/main
+      - name: Check tag matches package version
+        env:
+          TAG: ${{ steps.tag.outputs.value }}
+        run: python3 scripts/verify_release_version.py --tag "$TAG"
+      - name: Detect prerelease tag
+        id: prerelease
+        run: |
+          tag="${{ steps.tag.outputs.value }}"
+          if echo "$tag" | grep -Eq '(a|b|rc)[0-9]*$'; then
+            echo "value=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.value }}
+          name: ${{ steps.tag.outputs.value }}
+          generate_release_notes: true
+          prerelease: ${{ steps.prerelease.outputs.value }}
+      - name: Trigger publish workflow
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          target="${{ steps.prerelease.outputs.value == 'true' && 'testpypi' || 'pypi' }}"
+          tag="${{ steps.tag.outputs.value }}"
+          gh workflow run publish.yml -f target="$target" -f tag="$tag"

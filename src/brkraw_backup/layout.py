@@ -42,6 +42,18 @@ def create_new(path: Path, mode: str = "wb"):
     return os.fdopen(fd, mode, encoding="utf-8")
 
 
+def create_exclusive(path: Path, mode: str = "wb"):
+    """Open a new file at `path` that must not exist yet (FileExistsError otherwise; nothing is unlinked)."""
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    if "b" in mode:
+        return os.fdopen(fd, mode)
+    return os.fdopen(fd, mode, encoding="utf-8")
+
+
+def utc_stamp() -> str:
+    return _dt.datetime.now(tz=_dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+
+
 def check_file_name(name: str) -> Optional[str]:
     """Problem text if `name` is not a plain file name (used for --registry)."""
     if not isinstance(name, str) or not name.strip() or name in (".", ".."):
@@ -83,14 +95,25 @@ def is_candidate_raw_dir(name: str) -> bool:
     return True
 
 
-def raw_candidates(raw_root: Path) -> Dict[str, Path]:
-    out: Dict[str, Path] = {}
+def is_raw_dataset(path: Path) -> bool:
+    """A raw dataset holds a `subject` file directly inside it."""
+    return (path / "subject").is_file()
+
+
+def _raw_dirs(raw_root: Path) -> List[Path]:
     if not raw_root.is_dir():
-        return out
-    for entry in sorted(raw_root.iterdir()):
-        if entry.is_dir() and is_candidate_raw_dir(entry.name):
-            out[entry.name] = entry
-    return out
+        return []
+    return [e for e in sorted(raw_root.iterdir()) if e.is_dir() and is_candidate_raw_dir(e.name)]
+
+
+def raw_candidates(raw_root: Path) -> Dict[str, Path]:
+    """key -> folder for every raw dataset (a non-dot folder with a `subject` file) directly under raw_root."""
+    return {e.name: e for e in _raw_dirs(raw_root) if is_raw_dataset(e)}
+
+
+def raw_non_datasets(raw_root: Path) -> Dict[str, Path]:
+    """key -> folder for non-dot folders under raw_root without a `subject` file (never archived)."""
+    return {e.name: e for e in _raw_dirs(raw_root) if not is_raw_dataset(e)}
 
 
 def archive_key(name: str) -> Optional[str]:
@@ -277,22 +300,34 @@ def trash_generations(archive_root: Path, key: str) -> List[Path]:
     return sorted(p for p in kdir.iterdir() if not p.name.startswith("."))
 
 
-def new_generation(archive_root: Path, key: str) -> Path:
-    """Create and return a new, empty trash generation folder <trash>/<key>/<UTC stamp>/."""
+def plan_generation(archive_root: Path, key: str) -> Path:
+    """Name a new trash generation folder <trash>/<key>/<UTC stamp>/ without creating it."""
     problem = trash_link_problem(archive_root, key)
     if problem:
         raise OSError(problem)
     kdir = trash_key_dir(archive_root, key)
-    kdir.mkdir(parents=True, exist_ok=True)
     stamp = _dt.datetime.now(tz=_dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     n = 0
     while True:
         gen = kdir / (stamp if n == 0 else "%s-%d" % (stamp, n))
-        try:
-            gen.mkdir()
+        if not os.path.lexists(str(gen)):
             return gen
-        except FileExistsError:
-            n += 1
+        n += 1
+
+
+def make_generation(archive_root: Path, gen: Path) -> Path:
+    """Create the planned generation folder (a leftover empty one from an earlier run is reused)."""
+    problem = trash_link_problem(archive_root, gen.parent.name)
+    if problem:
+        raise OSError(problem)
+    gen.parent.mkdir(parents=True, exist_ok=True)
+    gen.mkdir(exist_ok=True)
+    return gen
+
+
+def new_generation(archive_root: Path, key: str) -> Path:
+    """Create and return a new, empty trash generation folder <trash>/<key>/<UTC stamp>/."""
+    return make_generation(archive_root, plan_generation(archive_root, key))
 
 
 def fsync_dir(path: Path) -> None:

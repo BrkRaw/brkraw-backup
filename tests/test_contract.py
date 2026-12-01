@@ -18,7 +18,7 @@ import pytest
 import damage as D
 import fixtures as F
 from brkraw.cli.main import main
-from brkraw_backup import actions, layout, plugin, verify
+from brkraw_backup import actions, layout, model, plugin, verify
 
 TWO_D = "1/pdata/1/2dseq"
 SRC = Path(__file__).resolve().parents[1] / "src" / "brkraw_backup"
@@ -103,8 +103,8 @@ def test_create_all_missing_verifies_content_and_records_it(env, caplog):
     for key in ("S1", "S2"):
         z = env.arc / ("%s.zip" % key)
         assert verify.verify_archive(z, env.raw / key, level="content").ok
-        v = registry(env)["datasets"][key]["verify"]
-        assert v["level"] == "content" and v["ok"] is True
+        v = registry(env)["datasets"][key]["checks"]["content"]
+        assert v["level"] == "content" and v["ok"] is True and v["raw_fingerprint"].startswith("sha256:")
     assert not list(env.arc.glob("*.partial"))
     assert "content verified" in caplog.text
 
@@ -208,7 +208,7 @@ def test_choi_resume_after_replace_with_changed_raw_finishes(env, monkeypatch, c
         assert bk(env, "repair", "S1") == 0
     assert "raw changed since" in caplog.text
     assert layout.read_journal(env.arc, "S1") is None
-    assert registry(env)["datasets"]["S1"]["verify"]["level"] == "crc"
+    assert registry(env)["datasets"]["S1"]["checks"]["crc"]["ok"] is True
     assert bk(env, "repair", "S1") == 0                       # and a new repair takes scan 3 in
     assert verify.verify_archive(z, study, level="content").ok
 
@@ -253,7 +253,7 @@ def test_status_shows_verify_level_and_time(env, caplog):
     caplog.clear()
     with caplog.at_level(logging.INFO):
         assert bk(env, "status") == 0
-    assert "VERIFY" in caplog.text and "content:OK" in caplog.text
+    assert "PROOF" in caplog.text and "CONTENT_OK" in caplog.text and "SAFE_TO_DELETE_RAW" in caplog.text
 
 
 # --- T1 same-size content change -------------------------------------------
@@ -266,7 +266,7 @@ def test_t1_same_size_change_fails_content_passes_crc(env, caplog):
         assert bk(env, "verify", "S1", "--level", "content") == 1
     assert "content_mismatch" in caplog.text and TWO_D in caplog.text
     assert bk(env, "verify", "S1") == 0                      # crc: the archive itself is fine
-    assert registry(env)["datasets"]["S1"]["verify"]["level"] == "crc"
+    assert registry(env)["datasets"]["S1"]["checks"]["crc"]["ok"] is True
     assert sha(z) == arc_b and state(env.raw) == raw_b
 
 
@@ -291,7 +291,7 @@ def test_t2b_truncated_zip_corrupt_then_repair(env, caplog):
         assert bk(env, "verify", "S1") == 1
     assert "unreadable_zip" in caplog.text
     assert bk(env, "status", "--scan") == 0
-    assert registry(env)["datasets"]["S1"]["status"] == "CORRUPT"
+    assert model.row_state(registry(env)["datasets"]["S1"]).next == "FIX:archive_unreadable"
     assert bk(env, "repair", "S1") == 0
     assert bk(env, "verify", "S1", "--level", "content") == 0
     gens = generations(env)
@@ -314,16 +314,16 @@ def test_t3_interrupted_repair_keeps_a_whole_archive_and_resumes(env, monkeypatc
     raw_b = state(env.raw)
 
     if stop_at == "writing_partial":
-        real_write = zipfile.ZipFile.write
+        real_add = actions._add_member
         n = {"c": 0}
 
-        def failing(self, *a, **k):
+        def failing(*a, **k):
             n["c"] += 1
             if n["c"] > 2:
                 raise Stop("interrupted while writing")
-            return real_write(self, *a, **k)
+            return real_add(*a, **k)
 
-        monkeypatch.setattr(zipfile.ZipFile, "write", failing)
+        monkeypatch.setattr(actions, "_add_member", failing)
     else:
         def hook(op, key, step):
             if step == stop_at:
@@ -350,7 +350,7 @@ def test_t3_interrupted_repair_keeps_a_whole_archive_and_resumes(env, monkeypatc
     caplog.clear()
     with caplog.at_level(logging.INFO):
         assert bk(env, "status", "--issues") == 0
-    assert "unfinished:repair:" in caplog.text and "UNFINISHED" in caplog.text
+    assert "unfinished:repair:" in caplog.text and "FIX:unfinished:repair:" in caplog.text
     assert state(env.raw) == raw_b
 
     assert bk(env, "repair", "S1") == 0                   # rerun finishes the work
@@ -405,7 +405,7 @@ def test_t5_two_archives_for_one_key(env, caplog):
     F.zip_study(study, env.arc / "S1.PvDatasets")
     assert bk(env, "status", "--scan") == 0
     entry = registry(env)["datasets"]["S1"]
-    assert entry["status"] == "DUPLICATE" and "duplicate_archive" in entry["issues"]
+    assert model.row_state(entry).next == "FIX:duplicate_archive" and "duplicate_archive" in entry["issues"]
     before = state(env.tmp)
     with caplog.at_level(logging.INFO):
         assert bk(env, "create", "S1") == 2
@@ -505,7 +505,8 @@ def test_t8_remove_registry_failure_keeps_journal_and_stops(env, monkeypatch, ca
     assert bk(env, "repair", "S1") == 2                       # other op refused while unfinished
     assert bk(env, "remove", "S1") == 0                       # rerun finishes
     assert layout.read_journal(env.arc, "S1") is None
-    assert "removed_at" in registry(env)["datasets"]["S1"]
+    entry = registry(env)["datasets"]["S1"]
+    assert entry["history"][-1]["action"] == "remove" and entry["archive"]["present"] is False
 
 
 def test_t8_purge_stops_midway_and_reports(env, monkeypatch, caplog):
@@ -686,8 +687,19 @@ def test_every_file_write_goes_through_create_new():
     found = []
     for path in sorted(SRC.glob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"))
+        # The one allowed write-mode open: a ZipFile member, zf.open(zinfo, "w") in actions._add_member.
+        # It writes a member inside the new zip (itself made by create_new), not a filesystem file.
+        allowed = set()
+        if path.name == "actions.py":
+            for fn in ast.walk(tree):
+                if isinstance(fn, ast.FunctionDef) and fn.name == "_add_member":
+                    for c in ast.walk(fn):
+                        if (isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute) and c.func.attr == "open"
+                                and isinstance(c.func.value, ast.Name) and c.func.value.id == "zf"
+                                and c.args and isinstance(c.args[0], ast.Name) and c.args[0].id == "zi"):
+                            allowed.add(id(c))
         for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
+            if not isinstance(node, ast.Call) or id(node) in allowed:
                 continue
             f = node.func
             is_open = (isinstance(f, ast.Name) and f.id == "open") or (isinstance(f, ast.Attribute) and f.attr == "open")

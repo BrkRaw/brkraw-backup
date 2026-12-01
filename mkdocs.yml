@@ -1,0 +1,11 @@
+site_name: brkraw-backup
+site_description: Backup and archive CLI plugin for brkraw.
+repo_url: https://github.com/BrkRaw/brkraw-backup
+repo_name: BrkRaw/brkraw-backup
+edit_uri: edit/main/docs/
+theme:
+  name: material
+nav:
+  - Home: index.md
+  - Developer:
+      - Releasing: dev/releasing.md

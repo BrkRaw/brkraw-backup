@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "brkraw-backup: Backup and archive plugin for BrkRaw"
+type: software
+version: "0.3.0rc1"
+date-released: 2026-12-01
+authors:
+  - family-names: Lee
+    given-names: Sung-Ho
+    orcid: "https://orcid.org/0000-0001-5292-0747"
+    affiliation: "Center for Animal MRI (CAMRI), University of North Carolina at Chapel Hill, Chapel Hill, NC, United States"
+repository-code: "https://github.com/BrkRaw/brkraw-backup"
+url: "https://brkraw.github.io"
+license: "GPL-3.0-only"
+keywords:
+  - bruker
+  - paravision
+  - mri
+  - backup

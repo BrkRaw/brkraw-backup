@@ -41,14 +41,28 @@ class VerifyResult:
     def reason(self) -> Optional[str]:
         return ",".join(self.reasons) if self.reasons else None
 
-    def as_record(self, archive_path: Path) -> Dict[str, Any]:
-        return {
+    def as_record(self, archive_path: Path, raw_fingerprint: Optional[str] = None) -> Dict[str, Any]:
+        """Check record for the registry. The archive identity (size, mtime_ns) is read from the file now;
+        a content check also carries the fingerprint of the raw folder it was made against."""
+        size: Optional[int] = None
+        mtime_ns: Optional[int] = None
+        try:
+            st = os.stat(archive_path)
+            size, mtime_ns = int(st.st_size), int(st.st_mtime_ns)
+        except OSError:
+            pass
+        rec: Dict[str, Any] = {
             "level": self.level,
             "ok": self.ok,
             "reason": self.reason,
             "checked_at": self.checked_at,
             "archive_path": str(archive_path),
+            "archive_bytes": size,
+            "archive_mtime_ns": mtime_ns,
         }
+        if self.level == "content":
+            rec["raw_fingerprint"] = raw_fingerprint
+        return rec
 
 
 def _now() -> str:

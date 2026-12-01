@@ -22,10 +22,12 @@ import filecmp
 import os
 from pathlib import Path
 import shutil
+import time
 import zipfile
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
-from . import layout
+from . import layout, model
+from .fingerprint import Fingerprint, raw_fingerprint
 from .verify import VerifyResult, verify_archive
 
 REPAIR_STEPS = layout.REPAIR_STEPS
@@ -34,8 +36,12 @@ REMOVE_STEPS = layout.REMOVE_STEPS
 # Test hook: called as _step_hook(op, key, step) after each journal step is written.
 _step_hook: Optional[Callable[[str, str, str], None]] = None
 
-Recorder = Callable[[str, Dict[str, Any]], None]
+# record(key, update): update(entry) changes that KEY's registry row; the caller saves the registry.
+Recorder = Callable[[str, Callable[[Dict[str, Any]], None]], None]
 ProgressReporter = Callable[[int, int, str], None]
+
+
+NOT_A_DATASET = "not_a_dataset (no subject file); create never archives it"
 
 
 class TargetError(Exception):
@@ -46,6 +52,14 @@ class TargetError(Exception):
 
 class OperationError(Exception):
     """A step failed in a way that leaves the journal for a later run."""
+
+
+class RawFileError(Exception):
+    """A raw file could not be read (broken symbolic link, permission, vanished)."""
+
+    def __init__(self, rel: str):
+        super().__init__("unreadable_raw_file:%s" % rel)
+        self.rel = rel
 
 
 @dataclass
@@ -107,6 +121,7 @@ def resolve_targets(
     if path is not None and len(keys) != 1:
         problems.append("--path needs exactly one KEY")
     raws = layout.raw_candidates(raw_root) if raw_root is not None else {}
+    not_datasets = layout.raw_non_datasets(raw_root) if raw_root is not None else {}
     arcs = layout.archive_candidates(archive_root)
     targets: List[Target] = []
 
@@ -164,13 +179,25 @@ def resolve_targets(
                 continue
 
         if op == "create":
-            if t.raw_path is None:
+            if t.raw_path is None and key in not_datasets:
+                t.raw_path = not_datasets[key]
+                t.skip = NOT_A_DATASET
+            elif t.raw_path is None:
                 problems.append("%s: no raw folder with this name" % key)
                 continue
-            if t.archive_path is not None:
+            elif t.archive_path is not None:
                 t.skip = "archive exists (%s)" % t.archive_path.name
         elif op == "repair":
-            if t.raw_path is None:
+            if t.journal is None and t.archive_path is not None and t.archive_path.name.endswith("PvDatasets"):
+                problems.append(
+                    "%s: the only archive is a .PvDatasets export (%s); repair would write zip bytes under that name. "
+                    "Nothing changed; use `brkraw backup create` after moving it away, or pass --path to a .zip"
+                    % (key, t.archive_path.name)
+                )
+                continue
+            swapped = t.journal is not None and layout.REPAIR_STEPS.index(str(t.journal.get("step"))) >= \
+                layout.REPAIR_STEPS.index("replaced")
+            if t.raw_path is None and not swapped:
                 problems.append("%s: raw folder missing; repair needs raw (nothing changed)" % key)
                 continue
             if t.archive_path is None and t.journal is None:
@@ -213,7 +240,10 @@ def plan_create_all(raw_root: Path, archive_root: Path) -> List[Target]:
         if key in journals:
             t.skip = "unfinished %s" % journals[key].get("op")
         out.append(t)
-    return out
+    for key, raw in layout.raw_non_datasets(raw_root).items():
+        if key not in arcs:
+            out.append(Target(key=key, raw_path=raw, skip=NOT_A_DATASET))
+    return sorted(out, key=lambda x: x.key)
 
 
 # --- writing a zip -----------------------------------------------------------
@@ -228,8 +258,36 @@ def _walk_files(root: Path) -> List[tuple]:
     return files
 
 
+_ZIP_MIN = (1980, 1, 1, 0, 0, 0)
+
+
+def _zip_date(mtime: float) -> tuple:
+    try:
+        dt = tuple(time.localtime(mtime)[:6])
+    except (OverflowError, OSError, ValueError):
+        return _ZIP_MIN
+    if dt[0] < 1980 or dt[0] > 2107:
+        return _ZIP_MIN
+    return dt
+
+
+def _add_member(zf: zipfile.ZipFile, full: Path, arcname: str) -> None:
+    st = os.stat(full)
+    date = _zip_date(st.st_mtime)
+    zi = zipfile.ZipInfo(arcname, date)
+    zi.compress_type = zipfile.ZIP_DEFLATED
+    zi.external_attr = (st.st_mode & 0xFFFF) << 16
+    zi.file_size = st.st_size
+    with open(full, "rb") as src, zf.open(zi, "w", force_zip64=st.st_size >= zipfile.ZIP64_LIMIT) as dst:
+        shutil.copyfileobj(src, dst, 1 << 20)
+
+
 def write_zip(raw_path: Path, dest: Path, *, root_name: str, reporter: Optional[ProgressReporter] = None) -> int:
-    """Write a new zip of raw_path at dest (truncating dest), members under root_name/."""
+    """Write a new zip of raw_path at dest (truncating dest), members under root_name/.
+
+    Member dates before 1980 (or after 2107) are stored as the zip minimum date; the CRC is what
+    verify compares. A raw file that cannot be read raises RawFileError.
+    """
     files = _walk_files(raw_path)
     total = len(files)
     with layout.create_new(dest, "wb") as fh:
@@ -237,7 +295,10 @@ def write_zip(raw_path: Path, dest: Path, *, root_name: str, reporter: Optional[
             for idx, (full, rel) in enumerate(files, start=1):
                 if reporter:
                     reporter(idx, total, "zip:write")
-                zf.write(full, "%s/%s" % (root_name, rel))
+                try:
+                    _add_member(zf, full, "%s/%s" % (root_name, rel))
+                except OSError:
+                    raise RawFileError(rel)
         fh.flush()
         os.fsync(fh.fileno())
     return total
@@ -269,6 +330,23 @@ def _place_new(partial: Path, dest: Path) -> None:
     layout.fsync_dir(dest.parent)
 
 
+# --- registry rows -------------------------------------------------------------
+
+def _note_backup(
+    entry: Dict[str, Any], by: str, raw_path: Optional[Path], archive: Path, res: VerifyResult, fp: Optional[Fingerprint],
+    **fields: Any,
+) -> None:
+    """A new archive is in place and was checked: update where, backup and the check."""
+    now = layout.utcnow()
+    if raw_path is not None:
+        model.observe_raw(entry, str(raw_path), present=True, fingerprint=fp, now=now)
+    model.observe_archive(entry, [str(archive)], now=now)
+    fp_value = fp.value if (fp is not None and res.level == "content") else None
+    model.record_check(entry, res.as_record(archive, raw_fingerprint=fp_value))
+    model.record_backup(entry, str(archive), by, **fields)
+    model.reset_issues(entry)
+
+
 # --- create ------------------------------------------------------------------
 
 def create_one(
@@ -287,13 +365,35 @@ def create_one(
     if dry_run:
         return OpResult(t.key, True, "would create %s (then verify content)" % dest.name, archive_path=dest)
     archive_root.mkdir(parents=True, exist_ok=True)
-    write_zip(t.raw_path, partial, root_name=t.key, reporter=reporter)
-    res = verify_archive(partial, t.raw_path, level="content")
-    if not res.ok:
-        partial.unlink()
-        return OpResult(t.key, False, "new archive failed content verify: %s" % res.reason, verify=res)
-    _place_new(partial, dest)
-    record(t.key, {"last_backup": layout.utcnow(), "last_backup_archive_path": str(dest), "verify": res.as_record(dest)})
+    try:
+        fp = raw_fingerprint(t.raw_path)
+    except OSError as exc:
+        return OpResult(t.key, False, "raw folder could not be read (%s); nothing created" % type(exc).__name__)
+    raw_path = t.raw_path
+    try:
+        write_zip(t.raw_path, partial, root_name=t.key, reporter=reporter)
+        res = verify_archive(partial, t.raw_path, level="content")
+        if not res.ok:
+            partial.unlink()
+            return OpResult(t.key, False, "new archive failed content verify: %s" % res.reason, verify=res)
+        _place_new(partial, dest)
+
+        def update(entry: Dict[str, Any]) -> None:
+            _note_backup(entry, "create", raw_path, dest, res, fp)
+
+        record(t.key, update)
+    except Exception as exc:  # one KEY failing never stops the others; its .partial goes away
+        try:
+            partial.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+        if isinstance(exc, RawFileError):
+            why = str(exc)
+        else:
+            why = "%s: %s" % (type(exc).__name__, exc)
+        return OpResult(t.key, False, "create failed (%s); %s removed" % (why, partial.name))
     return OpResult(t.key, True, "created %s (content verified)" % dest.name, verify=res, archive_path=dest)
 
 
@@ -313,8 +413,8 @@ def _reached(journal: Dict[str, Any], steps: Sequence[str], step: str) -> bool:
     return steps.index(cur) >= steps.index(step)
 
 
-def _trash_copy(archive: Path, archive_root: Path, key: str) -> Path:
-    gen = layout.new_generation(archive_root, key)
+def _trash_copy(archive: Path, archive_root: Path, gen: Path) -> Path:
+    gen = layout.make_generation(archive_root, gen)
     dest = gen / archive.name
     try:
         os.link(archive, dest)
@@ -328,6 +428,16 @@ def _trash_copy(archive: Path, archive_root: Path, key: str) -> Path:
     return dest
 
 
+def _holder(archive: Path, trash_copy: Any) -> str:
+    """Which file is at the archive path after an interrupted swap: the OLD (same bytes as the trash copy) or the NEW one."""
+    try:
+        if trash_copy and Path(str(trash_copy)).is_file():
+            return "OLD" if filecmp.cmp(str(archive), str(trash_copy), shallow=False) else "NEW"
+    except OSError:
+        pass
+    return "unknown (old or new)"
+
+
 def repair_one(
     t: Target,
     archive_root: Path,
@@ -336,7 +446,7 @@ def repair_one(
     dry_run: bool,
     reporter: Optional[ProgressReporter] = None,
 ) -> OpResult:
-    assert t.raw_path is not None and t.archive_path is not None
+    assert t.archive_path is not None
     partial = layout.partial_path(archive_root, t.key)
     if dry_run:
         return OpResult(
@@ -356,25 +466,44 @@ def repair_one(
     archive = Path(str(journal["archive_path"]))
     partial = Path(str(journal["partial_path"]))
     res: Optional[VerifyResult] = None
+    fp: Optional[Fingerprint] = None
     # Decide from the journal as it was read, before any step below rewrites it.
     old_trash = journal.get("trash_path")
+    at_trash = _reached(journal, REPAIR_STEPS, "trash_copied")
     have_trash = bool(
         _reached(journal, REPAIR_STEPS, "trash_copied") and old_trash and Path(str(old_trash)).is_file()
     )
 
     if not _reached(journal, REPAIR_STEPS, "replaced"):
+        assert t.raw_path is not None
+        fp = raw_fingerprint(t.raw_path)
         write_zip(t.raw_path, partial, root_name=t.key, reporter=reporter)
-        _step(archive_root, journal, "partial_written")
+        if not at_trash:  # never move a journal back from trash_copied
+            _step(archive_root, journal, "partial_written")
         res = verify_archive(partial, t.raw_path, level="content")
         if not res.ok:
             partial.unlink()
+            if at_trash:
+                holder = _holder(archive, old_trash)
+                return OpResult(
+                    t.key, False,
+                    "rebuilt archive failed content verify (%s); %s now holds the %s archive; journal kept "
+                    "(the old archive is in the trash: %s). Fix the cause and run repair again"
+                    % (res.reason, archive.name, holder, old_trash),
+                    verify=res,
+                )
             layout.drop_journal(archive_root, t.key)
             return OpResult(t.key, False, "rebuilt archive failed content verify (%s); old archive unchanged" % res.reason, verify=res)
-        _step(archive_root, journal, "partial_verified")
+        if not at_trash:
+            _step(archive_root, journal, "partial_verified")
         if not have_trash:
             if not archive.is_file():
                 raise OperationError("%s: archive missing before the trash copy; journal kept" % t.key)
-            journal["trash_path"] = str(_trash_copy(archive, archive_root, t.key))
+            if not journal.get("trash_path"):
+                # Record the generation folder in the journal before it is created.
+                journal["trash_path"] = str(layout.plan_generation(archive_root, t.key) / archive.name)
+                layout.write_journal(archive_root, journal)
+            journal["trash_path"] = str(_trash_copy(archive, archive_root, Path(str(journal["trash_path"])).parent))
         _step(archive_root, journal, "trash_copied")
         os.replace(partial, archive)
         layout.fsync_dir(archive.parent)
@@ -385,16 +514,28 @@ def repair_one(
         # Resumed after the swap: the new archive was content-verified before it was
         # put in place. Raw may have changed since, so finish on a whole-archive (crc)
         # check instead of comparing with raw again, and say so.
-        res = verify_archive(archive, t.raw_path, level="content")
-        if not res.ok:
+        if t.raw_path is None:
             crc = verify_archive(archive, level="crc")
             if not crc.ok:
                 raise OperationError("%s: archive after replace failed crc verify (%s); journal kept" % (t.key, crc.reason))
-            note = "; raw changed since the archive was rebuilt (%s): run repair again to include it" % res.reason
+            note = "; raw folder not present: finished on a crc check of the archive"
             res = crc
+        else:
+            fp = raw_fingerprint(t.raw_path)
+            res = verify_archive(archive, t.raw_path, level="content")
+            if not res.ok:
+                crc = verify_archive(archive, level="crc")
+                if not crc.ok:
+                    raise OperationError("%s: archive after replace failed crc verify (%s); journal kept" % (t.key, crc.reason))
+                note = "; raw changed since the archive was rebuilt (%s): run repair again to include it" % res.reason
+                res = crc
     if not _reached(journal, REPAIR_STEPS, "registry_updated"):
-        record(t.key, {"last_repair": layout.utcnow(), "last_repair_trash_path": journal.get("trash_path"),
-                       "verify": res.as_record(archive)})
+        final, raw_path, trash_path = res, t.raw_path, journal.get("trash_path")
+
+        def update(entry: Dict[str, Any]) -> None:
+            _note_backup(entry, "repair", raw_path, archive, final, fp, trash_path=trash_path)
+
+        record(t.key, update)
         _step(archive_root, journal, "registry_updated")
     layout.drop_journal(archive_root, t.key)
     trash = journal.get("trash_path")
@@ -415,9 +556,10 @@ def remove_one(t: Target, archive_root: Path, record: Recorder, *, dry_run: bool
             "version": 1, "op": "remove", "key": t.key, "step": None,
             "archive_path": str(t.archive_path), "trash_path": None, "started_at": layout.utcnow(),
         }
-        gen = layout.new_generation(archive_root, t.key)
+        gen = layout.plan_generation(archive_root, t.key)
         journal["trash_path"] = str(gen / t.archive_path.name)
-        _step(archive_root, journal, "started")
+        _step(archive_root, journal, "started")   # the generation folder is named in the journal first
+        layout.make_generation(archive_root, gen)
     archive = Path(str(journal["archive_path"]))
     trash = Path(str(journal["trash_path"]))
 
@@ -433,7 +575,14 @@ def remove_one(t: Target, archive_root: Path, record: Recorder, *, dry_run: bool
             raise OperationError("%s: neither the archive nor its trash copy exists; journal kept" % t.key)
         _step(archive_root, journal, "moved")
     if not _reached(journal, REMOVE_STEPS, "registry_updated"):
-        record(t.key, {"removed_at": layout.utcnow(), "removed_trash_path": str(trash)})
+        key = t.key
+
+        def update(entry: Dict[str, Any]) -> None:
+            remaining = [str(p) for p in layout.archive_candidates(archive_root).get(key, []) if p != archive]
+            model.observe_archive(entry, remaining)
+            model.record_action(entry, "remove", archive_path=str(archive), trash_path=str(trash))
+
+        record(t.key, update)
         _step(archive_root, journal, "registry_updated")
     layout.drop_journal(archive_root, t.key)
     return OpResult(t.key, True, "moved %s to the trash" % archive.name, archive_path=archive, trash_path=trash)
@@ -471,7 +620,7 @@ def purge_one(t: Target, archive_root: Path, record: Recorder, *, dry_run: bool)
     except OSError:
         pass
     try:
-        record(t.key, {"purged_at": layout.utcnow()})
+        record(t.key, lambda entry: model.record_action(entry, "purge", generations=len(deleted)))
     except Exception as exc:  # the deletion is done; only the registry note is missing
         return OpResult(t.key, False, "deleted %d trash generation(s), but the registry was not updated (%s)"
                         % (len(deleted), exc), deleted=deleted)

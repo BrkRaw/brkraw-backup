@@ -1,0 +1,42 @@
+name: Deploy Docs
+
+# Deploys the gh-pages branch of this repository, only for a final release
+# (never for a prerelease). Needs mkdocs.yml; skipped until the module has docs.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    if: ${{ github.repository == 'BrkRaw/brkraw-backup' && (github.event_name != 'release' || github.event.release.prerelease == false) }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check for docs
+        id: docs
+        run: |
+          if [ -f mkdocs.yml ]; then echo "present=true" >> "$GITHUB_OUTPUT"; else echo "present=false" >> "$GITHUB_OUTPUT"; echo "No mkdocs.yml; skipping."; fi
+      - uses: actions/setup-python@v5
+        if: ${{ steps.docs.outputs.present == 'true' }}
+        with:
+          python-version: "3.x"
+      - name: Install MkDocs
+        if: ${{ steps.docs.outputs.present == 'true' }}
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "mkdocs<2" "mkdocs-material<10"
+      - name: Build site
+        if: ${{ steps.docs.outputs.present == 'true' }}
+        run: mkdocs build --strict --site-dir site
+      - name: Deploy to gh-pages
+        if: ${{ steps.docs.outputs.present == 'true' }}
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_branch: gh-pages
+          publish_dir: site

@@ -42,7 +42,7 @@ paths, and `--dry-run` to show what would happen without changing anything.
 | `remove KEY...` | Moves archives into the trash. | the named archives |
 | `purge KEY...` | Permanently deletes trash copies of the named keys, after confirmation. | the trash only |
 | `init RAW ARCHIVE` | Saves the two folders in brkraw's config. | config only |
-| `migrate`, `about` | Advanced: import a 0.3.x cache; show versions and paths. | registry (`migrate`) |
+| `migrate --to-v2`, `migrate`, `about` | Advanced: convert the registry to version 2; import a legacy cache; show versions and paths. | registry (`migrate`) |
 
 A *KEY* is the raw folder name; its archive is `<KEY>.zip` (or a ParaVision
 `<KEY>.PvDatasets` export) in the archive folder.
@@ -58,14 +58,88 @@ work stops the whole call (exit code 2).
 brkraw backup status                  # from the registry (no folder scan)
 brkraw backup status --scan           # look at raw and archive folders again
 brkraw backup status --scan --issues  # only datasets with a problem, with the problem
-brkraw backup status --status TODO,UNFINISHED
+brkraw backup status --status BACKUP,VERIFY,FIX
 ```
 
-Columns: scan counts, sizes, `BACKUP_AT`, `STATUS`, and the last verification
-(`VERIFY` such as `crc:OK` or `content:FAIL`, and `VERIFY_AT`). Problems include
+Columns: `KEY`, `WHERE`, `PROOF`, `NEXT`, raw size, archive size, `BACKUP_AT` and
+`CHECKED_AT` (the time of the check behind `PROOF`). Without `--scan` the header
+says "as of <last scan time>". Problems include
 `duplicate_archive` (a KEY has both `.zip` and `.PvDatasets`),
 `unfinished:<op>:<step>` (an interrupted `repair`/`remove`) and `partial_file`
 (an interrupted `create`). Unfinished work is shown even without `--scan`.
+
+Each KEY has three values. `NEXT` is computed when `status` runs from the stored
+facts; it is never stored.
+
+**WHERE**: where the dataset was last seen (last scan, or the last action on that KEY).
+
+| WHERE | Meaning |
+| --- | --- |
+| `RAW_ONLY` | raw folder only, no archive |
+| `BOTH` | raw folder and archive |
+| `ARCHIVE_ONLY` | archive only |
+| `GONE` | neither; only a registry row is left |
+
+**PROOF**: what the current archive has been shown to hold, from `verify`/`create`/`repair` checks.
+
+Only checks of the current archive count. A check belongs to an archive by
+archive path plus size plus modification time. When the archive is removed,
+replaced or changed, earlier checks stop counting for `PROOF` (they stay in the
+history).
+
+`PROOF` is decided in this order; the first matching rule wins, so each row gets
+exactly one value:
+
+1. `NONE`: no check of the current archive.
+2. `FAILED:<reason>`: the most recent check of the current archive failed.
+3. From here on only checks that passed after the most recent failure count.
+4. A content check passed and the raw folder is present:
+   - a. `CONTENT_OK`: the check recorded a raw fingerprint and it equals the current raw fingerprint.
+   - b. `STALE`: otherwise (the fingerprint differs, or none was recorded).
+5. A content check passed and the raw folder is gone:
+   - a. `CONTENT_PAST`: the check recorded a raw fingerprint, and the last raw fingerprint seen in the registry (kept after the raw folder disappears) is missing or equal to it.
+   - b. `CONTENT_PAST_NOFP`: otherwise (no fingerprint was recorded, as in checks migrated from version 1, or the raw folder changed after the check and before it disappeared).
+6. `CRC_OK`: a crc check passed (and no content check passed).
+7. `LIST_OK`: only a list check passed.
+
+Strength, strongest first: `CONTENT_OK`, `CONTENT_PAST`, `CONTENT_PAST_NOFP`,
+`CRC_OK`, `LIST_OK`, `STALE`, `NONE`. `FAILED:<reason>` is a fault, not a strength.
+
+**Most complete backup.** Before raw deletion it is `WHERE=BOTH` with
+`PROOF=CONTENT_OK` (`NEXT=SAFE_TO_DELETE_RAW`, as of the last scan: run
+`status --scan` first). After deletion it is `ARCHIVE_ONLY` with `CONTENT_PAST`.
+
+**NEXT**: the one thing to do. Decided in this order; the first match wins, so
+every (`WHERE`, `PROOF`) pair gives exactly one value.
+
+1. `FIX:<reason>`: for `unfinished:<op>:<step>`, `partial_file`, `duplicate_archive`, `archive_unreadable`, `raw_unreadable`, `not_a_dataset`, and for `PROOF=FAILED:<reason>`. Fix the cause first: rerun the interrupted `repair`/`remove`; delete or `remove` the extra archive; `repair KEY` for a bad archive; check the raw folder for an unreadable one.
+2. `BACKUP`: `WHERE=RAW_ONLY`. Run `brkraw backup create KEY`.
+3. `WHERE=BOTH`: `SAFE_TO_DELETE_RAW` when `PROOF=CONTENT_OK` (the archive matches the raw folder; you may delete the raw folder yourself, brkraw-backup never does); otherwise `VERIFY` (`brkraw backup verify KEY --level content`).
+4. `WHERE=ARCHIVE_ONLY`: `DONE` when `PROOF` is `CONTENT_PAST`, `CONTENT_PAST_NOFP` or `CRC_OK` (nothing more can be proven without the raw folder; `PROOF` shows how strong `DONE` is); `VERIFY` when `PROOF` is `NONE` or `LIST_OK` (`brkraw backup verify KEY`).
+5. `LOST`: `WHERE=GONE`. Neither raw nor archive exists. Restore from elsewhere, or `purge` the trash copy only on purpose.
+
+`--status` filters on `NEXT`. Valid tokens: `BACKUP`, `VERIFY`, `SAFE_TO_DELETE_RAW`,
+`DONE`, `FIX`, `LOST` (comma-separated). An unknown token exits 2 and lists the
+valid ones. There are no aliases; an old name such as `TODO` or `OK` gets a
+one-line hint naming the new value. `--issues` shows every row whose `NEXT` is
+`FIX` or `LOST`.
+
+**STATUS vs checks and staleness.** `status` without `--scan` reads the registry; it
+does not look at the disk again. Every action updates its own KEY's row (`create`:
+`WHERE`, backup and the content check; `repair`: the same; `verify`: the checks;
+`remove`: `WHERE`; `purge`: trash only), so a plain `status` is current for keys
+touched since the last scan. A passing content check is tied to the raw folder as
+it was: a fingerprint (sha256 over every file's relative path, size and
+modification time; symlinks by target) is stored with it. If the raw folder changes
+afterwards, `PROOF` becomes `STALE` and `NEXT` goes back to `VERIFY`, so
+`SAFE_TO_DELETE_RAW` never shows for a raw folder that changed after the check.
+The fingerprint is computed by `status --scan`, `create`, `repair` and
+`verify --level content`.
+
+**Raw dataset rule.** A raw dataset is a non-dot directory directly under the raw
+folder that holds a `subject` file. A directory without it is listed with
+`NEXT=FIX:not_a_dataset` and is never archived by `create` (a warning; exit 0 if
+nothing else failed). A directory whose name contains `import` is still excluded.
 
 `status --scan` loads each folder with brkraw to count scans; it is a quick look,
 not a verification. Use `verify` for that.
@@ -78,11 +152,15 @@ brkraw backup create S1 S2        # only these
 brkraw backup create --dry-run
 ```
 
-`create` never touches an existing archive: a KEY that already has one is
+Only raw datasets (see "Raw dataset rule" above) are archived. `create` never touches an existing archive: a KEY that already has one is
 skipped. It writes `<KEY>.zip.partial`, checks it at `content` level against the
 raw folder, and only then puts it in place as `<KEY>.zip`. If the check fails (for
 example the raw folder changed while it was being archived), nothing is left
-behind and the exit code is 1.
+behind and the exit code is 1. Any error while writing, checking or placing a KEY
+removes that KEY's `.partial` file and reports the error; other KEYs continue, and
+the exit code is 1 if any KEY failed. Files dated before 1980 are stored with the
+zip minimum date (verify compares the stored CRC, not the date). A broken symlink
+or an unreadable file fails that KEY with `unreadable_raw_file:<relpath>`.
 
 ### `verify`
 
@@ -136,6 +214,12 @@ stopped after step 4 and the raw folder has changed since, the rerun finishes on
 `crc` check of the new archive and tells you to run `repair` again to include the
 change. `repair`
 refuses a KEY whose raw folder is missing (exit code 2); nothing is changed.
+It also refuses (exit 2, nothing changed) a KEY whose only archive is a
+`.PvDatasets` export, unless `--path` names a `.zip`; it never writes zip bytes
+under a `.PvDatasets` name. If a rerun finds a journal at step 3 or later and the
+content check fails, the journal is kept and the message says which file (old or
+new) is now at the archive path. The trash generation directory is recorded in the
+journal before it is created.
 
 ### `remove` and `purge`
 
@@ -147,7 +231,10 @@ brkraw backup purge S1 --yes
 
 `remove` only moves the archive into `<archive>/.brkraw-backup-trash/<KEY>/<UTC time>/`
 in one step; nothing is deleted. `purge` deletes only what is in the trash for the
-named KEYs. It lists the paths and sizes first and needs `yes` (or `--yes`). If a
+named KEYs. It lists the paths and sizes first and needs `yes` (or `--yes`).
+When a KEY has no raw folder and no live archive, its trash copy is the last copy:
+`purge` lists it as `LAST COPY` and needs the KEY typed back, or `--yes --last-copy`
+(`--yes` alone is not enough). If a
 deletion fails it stops and tells you what was already deleted.
 
 ### Exit codes
@@ -155,6 +242,62 @@ deletion fails it stops and tells you what was already deleted.
 `0` done, `1` a check or step failed (the message says what; unfinished work keeps
 its journal), `2` nothing was done (bad name, missing raw for `repair`, unknown
 command, refused confirmation).
+
+## Registry version 2 and migration
+
+0.3.0 writes registry format version 2 in `<archive>/.brkraw-backup-registry.json`.
+Per KEY it holds `raw{}` (present, path, bytes, files, fingerprint, loadable, scan
+count, seen time), `archive{}` (present, paths, bytes, mtime_ns, loadable, scan
+count, seen time), `checks{}` (the latest `list`, `crc` and `content` check; the
+content check carries the raw fingerprint), `history` (at most 20 check or action
+records), `backup{}` (time, `create` or `repair`, archive path) and `issues`.
+`STATUS` is not stored; it is recomputed.
+
+Migration from 0.1.x and 0.2.0 registries (version 1):
+
+- Reading a version 1 registry converts it in memory; nothing is written.
+- The first command that writes the registry first copies the old file to
+  `.brkraw-backup-registry.v1.json` in the archive folder (never overwriting; if
+  one exists the copy gets a UTC timestamp in its name), then writes version 2.
+  Read-only commands and `--dry-run` never write anything.
+- Preview the result without writing: `brkraw backup migrate --to-v2 --dry-run`
+  prints, per KEY, old `STATUS` and `VERIFY` and the new `WHERE`/`PROOF`/`NEXT`,
+  with counts. Without `--dry-run` it converts now.
+- Old content checks carry no raw fingerprint: `PROOF` becomes `STALE` while the raw
+  folder exists (`NEXT=VERIFY`: run `verify --level content` again) and
+  `CONTENT_PAST_NOFP` when it is gone. Old `crc` and `list` checks keep their level. A
+  check whose archive is gone does not count.
+- Rows from the legacy cache `migrate` (key is a full raw path) are normalised to
+  the folder name; `WHERE` comes from the next scan (`GONE` until then).
+- Running it on a version 2 registry changes nothing. It is refused (exit 2,
+  nothing written) while a journal or a `.partial` file exists.
+- An unreadable registry is never overwritten from read-only paths; a write path
+  keeps it as `.bak` with a UTC timestamp.
+
+## Changes in 0.3.0
+
+Summary: status model v2 (`WHERE`, `PROOF`, `NEXT`), registry version 2 with
+automatic, backed-up migration from version 1, and safety fixes in `create`,
+`repair`, `remove` and `purge` (checked `.partial` files, journals, last-copy
+protection, no writes outside the archive folder).
+
+The `STATUS` column was replaced by `WHERE`, `PROOF` and `NEXT`, without aliases.
+`--status` takes only `NEXT` values:
+
+| Removed status name | Use instead |
+| --- | --- |
+| `TODO`, `NEED_BACKUP`, `MISSING` | `BACKUP` |
+| `OK` | `VERIFY` or `SAFE_TO_DELETE_RAW` (depends on `PROOF`) |
+| `ARCHIVED`, `RAW_REMOVED` | `DONE` |
+| `UNFINISHED`, `CORRUPT`, `INVALID`, `DUPLICATE`, `MISMATCH`, `UNKNOWN` | `FIX` (the reason follows: `FIX:<reason>`) |
+
+Also new: registry version 2 with automatic migration (see above), the raw dataset
+rule (`subject` file), `CHECKED_AT`, `STALE` proof after raw changes, the proof names `CONTENT_PAST` and
+`CONTENT_PAST_NOFP` for a passing content check whose raw folder is gone (the
+registry keeps the last raw fingerprint after the folder disappears), and the
+data-safety behaviour in `create`, `repair` and `purge`. The `.bak` write on an
+unreadable registry no longer happens on read-only paths. Rule unchanged:
+brkraw-backup never deletes a raw folder.
 
 ## Changes in 0.2.0
 
@@ -181,6 +324,7 @@ positional arguments). The registry keeps entries written by 0.1.x.
 | --- | --- |
 | `<KEY>.zip` | `create`, `repair` |
 | `<KEY>.zip.partial` | `create`, `repair` while writing |
+| `.brkraw-backup-registry.v1.json` | the first write on a version 1 registry (copy of the old file) |
 | `.brkraw-backup-registry.json` | `status --scan`, `create`, `verify`, `repair`, `remove`, `purge`, `migrate` (not with `--dry-run`) |
 | `.brkraw-backup-journal/<KEY>.json` | `repair`, `remove` while running |
 | `.brkraw-backup-trash/<KEY>/<UTC time>/` | `repair`, `remove`; emptied by `purge` |
