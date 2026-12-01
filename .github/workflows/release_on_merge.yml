@@ -1,0 +1,148 @@
+name: Release On Merge
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to create on the current main tip, the package version without v (e.g. 0.6.1)"
+        required: true
+      run_release:
+        description: "Trigger release workflow after tagging"
+        required: false
+        default: "true"
+        type: choice
+        options:
+          - "true"
+          - "false"
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  tag_release:
+    if: ${{ github.repository == 'BrkRaw/brkraw-backup' }}
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Detect version change
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+
+          # Default outputs
+          echo "changed=false" >> "$GITHUB_OUTPUT"
+
+          # Find the PR associated with this merge commit and ensure it has the 'release' label.
+          api="https://api.github.com/repos/${REPO}/commits/${SHA}/pulls"
+          pr_json=$(curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Accept: application/vnd.github.groot-preview+json" \
+            "$api" || true)
+          export PR_JSON="$pr_json"
+
+          pr_number=$(python3 - <<'PY'
+          import json, os
+          s = os.environ.get('PR_JSON','')
+          if not s.strip():
+            print('')
+            raise SystemExit(0)
+          data = json.loads(s)
+          if isinstance(data, list) and data:
+            print(data[0].get('number',''))
+          else:
+            print('')
+          PY
+          )
+
+          if [[ -z "${pr_number}" ]]; then
+            echo "No PR associated with ${SHA}. Skipping."
+            echo "This can happen for direct pushes, API failures, or insufficient token scopes."
+            exit 0
+          fi
+
+          labels_api="https://api.github.com/repos/${REPO}/issues/${pr_number}/labels"
+          labels_json=$(curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "$labels_api")
+          export LABELS_JSON="$labels_json"
+
+          has_release=$(python3 - <<'PY'
+          import json, os
+          labels = json.loads(os.environ['LABELS_JSON'])
+          names = {l.get('name','') for l in labels if isinstance(l, dict)}
+          print('true' if 'release' in names else 'false')
+          PY
+          )
+
+          if [[ "${has_release}" != "true" ]]; then
+            echo "PR #${pr_number} does not have 'release' label. Skipping."
+            echo "If this was a squash/rebase merge, ensure the PR is labeled before merging."
+            exit 0
+          fi
+
+          # Check whether version file changed in this push
+          if ! git diff --name-only "${BEFORE}" "${SHA}" | grep -q '^src/brkraw_backup/__init__.py$'; then
+            echo "src/brkraw_backup/__init__.py not changed. Skipping." 
+            exit 0
+          fi
+
+          version=$(python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          text = Path("src/brkraw_backup/__init__.py").read_text(encoding="utf-8").lstrip("\ufeff")
+          match = re.search(
+              r"__version__(?:\s*:\s*[^=]+)?\s*=\s*[\"']([^\"']+)[\"']",
+              text,
+          )
+          if not match:
+              raise SystemExit("No __version__ found in src/brkraw_backup/__init__.py")
+          print(match.group(1))
+          PY
+          )
+
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "value=$version" >> "$GITHUB_OUTPUT"
+        shell: bash
+      - name: Manual tag inputs
+        id: manual
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        run: |
+          set -euo pipefail
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "value=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          echo "run_release=${{ inputs.run_release }}" >> "$GITHUB_OUTPUT"
+      - name: Check tag matches package version
+        if: ${{ steps.version.outputs.changed == 'true' || steps.manual.outputs.changed == 'true' }}
+        env:
+          TAG: ${{ steps.manual.outputs.value || steps.version.outputs.value }}
+        run: python3 scripts/verify_release_version.py --tag "$TAG"
+      - name: Create and push tag
+        if: ${{ steps.version.outputs.changed == 'true' || steps.manual.outputs.changed == 'true' }}
+        run: |
+          tag="${{ steps.manual.outputs.value || steps.version.outputs.value }}"
+          if git rev-parse "$tag" >/dev/null 2>&1; then
+            echo "Tag $tag already exists. Skipping."
+            exit 0
+          fi
+          git tag "$tag" "${{ github.sha }}"
+          git push origin "$tag"
+      - name: Trigger release workflow
+        if: ${{ (steps.version.outputs.changed == 'true') || (steps.manual.outputs.changed == 'true' && steps.manual.outputs.run_release == 'true') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ steps.manual.outputs.value || steps.version.outputs.value }}"
+          gh workflow run release.yml -f tag="$tag"
