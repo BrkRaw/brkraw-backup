@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you use this software, please cite it as below."
 title: "brkraw-backup: Backup and archive plugin for BrkRaw"
 type: software
-version: "0.3.0rc1"
+version: "0.3.0"
 date-released: 2026-12-01
 authors:
   - family-names: Lee

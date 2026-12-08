@@ -1,6 +1,6 @@
 name: Create Release
 
-# Releases come only from main: check_release_ref.py refuses a tag that is not on origin/main.
+# check_release_ref.py: a prerelease tag must be on release/X.Y.Z; a final tag on release/X.Y.Z or main.
 # Started only by Release On Merge (after it tags a labeled release PR's merge
 # commit) or by hand. There is deliberately no tag-push trigger: a tag pushed
 # by mistake (for example a fork-only tag sent with --tags) must not release.

@@ -1,6 +1,6 @@
 name: Publish Package
 
-# Releases come only from main: check_release_ref.py refuses a tag that is not on origin/main.
+# check_release_ref.py: a prerelease tag must be on release/X.Y.Z; a final tag on release/X.Y.Z or main.
 
 on:
   workflow_dispatch:

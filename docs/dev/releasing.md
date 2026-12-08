@@ -22,6 +22,23 @@ reference flow (see `docs/dev/releasing.md` in brkraw).
 6. CI: `ci.yml` runs tests on pull requests and `main`. Jobs that publish or
    deploy carry the guard `if: github.repository == 'BrkRaw/brkraw-backup'`.
 
+## Main keeps only final releases
+
+`main` holds the last final release. New work goes to `release/X.Y.Z`.
+Prereleases (`aN`, `bN`, `rcN`) are tags on `release/X.Y.Z` and never reach
+`main`. After the final `X.Y.Z` is tagged on `release/X.Y.Z`, the branch is
+merged to `main` by pull request and deleted.
+
+- `scripts/check_release_ref.py` accepts a prerelease tag only on
+  `origin/release/X.Y.Z` (the tag base version) and refuses it on `main`. A
+  final tag is accepted on that release branch or on `main`.
+- The CI job `main-final-only` runs on pull requests with base `main` and runs
+  `scripts/check_main_version.py`, which fails when the package version is a
+  prerelease.
+- `release_on_merge.yml` runs on pushes to `main` and `release/**`. It finds
+  the pull request of the pushed commit through the API, so a squash merge
+  tags as well as a merge commit. It never tags a prerelease on `main`.
+
 ## TestPyPI and PyPI
 
 | Release kind | Example tag | Target |
