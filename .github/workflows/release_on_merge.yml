@@ -2,7 +2,7 @@ name: Release On Merge
 
 on:
   push:
-    branches: [main]
+    branches: [main, "release/**"]
   workflow_dispatch:
     inputs:
       tag:
@@ -93,7 +93,12 @@ jobs:
           fi
 
           # Check whether version file changed in this push
-          if ! git diff --name-only "${BEFORE}" "${SHA}" | grep -q '^src/brkraw_backup/__init__.py$'; then
+          if [[ "${BEFORE}" =~ ^0+$ ]]; then
+            changed_files=$(git diff-tree --no-commit-id --name-only -r "${SHA}")
+          else
+            changed_files=$(git diff --name-only "${BEFORE}" "${SHA}")
+          fi
+          if ! printf '%s\n' "${changed_files}" | grep -q '^src/brkraw_backup/__init__.py$'; then
             echo "src/brkraw_backup/__init__.py not changed. Skipping." 
             exit 0
           fi
@@ -112,6 +117,12 @@ jobs:
           print(match.group(1))
           PY
           )
+
+          # main keeps only final releases: never tag a prerelease from main.
+          if [[ "${GITHUB_REF_NAME}" == "main" ]] && ! [[ "${version}" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+            echo "Version ${version} on main is not a final release. Skipping."
+            exit 0
+          fi
 
           echo "changed=true" >> "$GITHUB_OUTPUT"
           echo "value=$version" >> "$GITHUB_OUTPUT"
