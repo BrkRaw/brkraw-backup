@@ -19,12 +19,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import filecmp
+import hashlib
 import os
 from pathlib import Path
 import shutil
+import tempfile
 import time
 import zipfile
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import layout, model
 from .fingerprint import Fingerprint, raw_fingerprint
@@ -259,6 +261,10 @@ def _walk_files(root: Path) -> List[tuple]:
 
 
 _ZIP_MIN = (1980, 1, 1, 0, 0, 0)
+DEFAULT_COMPRESSLEVEL = 6
+COPY_BLOCK = 8 << 20
+STAGING_ENV = "BRKRAW_BACKUP_STAGING"
+REMOTE_MODES = ("light", "full")
 
 
 def _zip_date(mtime: float) -> tuple:
@@ -271,18 +277,32 @@ def _zip_date(mtime: float) -> tuple:
     return dt
 
 
-def _add_member(zf: zipfile.ZipFile, full: Path, arcname: str) -> None:
+def _add_member(zf: zipfile.ZipFile, full: Path, arcname: str, *, compresslevel: int = DEFAULT_COMPRESSLEVEL,
+                store: bool = False) -> None:
     st = os.stat(full)
     date = _zip_date(st.st_mtime)
     zi = zipfile.ZipInfo(arcname, date)
-    zi.compress_type = zipfile.ZIP_DEFLATED
+    if store:
+        zi.compress_type = zipfile.ZIP_STORED
+    else:
+        zi.compress_type = zipfile.ZIP_DEFLATED
+        if compresslevel != DEFAULT_COMPRESSLEVEL:  # level 6 is zlib's default: leave it unset (same bytes as before)
+            zi._compresslevel = compresslevel  # type: ignore[attr-defined]
     zi.external_attr = (st.st_mode & 0xFFFF) << 16
     zi.file_size = st.st_size
     with open(full, "rb") as src, zf.open(zi, "w", force_zip64=st.st_size >= zipfile.ZIP64_LIMIT) as dst:
         shutil.copyfileobj(src, dst, 1 << 20)
 
 
-def write_zip(raw_path: Path, dest: Path, *, root_name: str, reporter: Optional[ProgressReporter] = None) -> int:
+def write_zip(
+    raw_path: Path,
+    dest: Path,
+    *,
+    root_name: str,
+    reporter: Optional[ProgressReporter] = None,
+    compresslevel: int = DEFAULT_COMPRESSLEVEL,
+    store: bool = False,
+) -> int:
     """Write a new zip of raw_path at dest (truncating dest), members under root_name/.
 
     Member dates before 1980 (or after 2107) are stored as the zip minimum date; the CRC is what
@@ -291,17 +311,159 @@ def write_zip(raw_path: Path, dest: Path, *, root_name: str, reporter: Optional[
     files = _walk_files(raw_path)
     total = len(files)
     with layout.create_new(dest, "wb") as fh:
-        with zipfile.ZipFile(fh, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        with zipfile.ZipFile(fh, "w", compression=zipfile.ZIP_STORED if store else zipfile.ZIP_DEFLATED) as zf:
             for idx, (full, rel) in enumerate(files, start=1):
                 if reporter:
                     reporter(idx, total, "zip:write")
                 try:
-                    _add_member(zf, full, "%s/%s" % (root_name, rel))
+                    _add_member(zf, full, "%s/%s" % (root_name, rel), compresslevel=compresslevel, store=store)
                 except OSError:
                     raise RawFileError(rel)
         fh.flush()
         os.fsync(fh.fileno())
     return total
+
+
+# --- local staging and the one network copy (0.4.0) ---------------------------------------
+
+@dataclass
+class WriteOptions:
+    """How a new archive reaches the archive root.
+
+    staging: local folder for the zip (default: BRKRAW_BACKUP_STAGING, else the system temp folder).
+    bwlimit: MB/s (1 MB = 2**20 bytes) for the network copy only; 0 = unlimited.
+    compresslevel: deflate level 0..9 (6 = the default). store: no compression.
+    remote_verify: 'light' (size + zip central directory) or 'full' (read the copy back, sha256).
+    """
+    staging: Optional[Path] = None
+    bwlimit: float = 0.0
+    compresslevel: int = DEFAULT_COMPRESSLEVEL
+    store: bool = False
+    remote_verify: str = "light"
+
+    def check(self) -> None:
+        if not 0 <= int(self.compresslevel) <= 9:
+            raise ValueError("compresslevel must be 0..9")
+        if self.bwlimit is not None and float(self.bwlimit) < 0:
+            raise ValueError("bwlimit must be 0 or more")
+        if self.remote_verify not in REMOTE_MODES:
+            raise ValueError("remote_verify must be one of: %s" % ", ".join(REMOTE_MODES))
+
+
+class StagingSpaceError(OperationError):
+    """Not enough free space in the local staging folder; nothing was written."""
+
+
+def staging_dir(options: Optional[WriteOptions] = None) -> Path:
+    if options is not None and options.staging:
+        return Path(options.staging).expanduser()
+    env = os.environ.get(STAGING_ENV)
+    if env:
+        return Path(env).expanduser()
+    return Path(tempfile.gettempdir())
+
+
+def _copy_paced(src: Path, dest: Path, bwlimit: float) -> Tuple[str, int]:
+    """Copy src to a new file dest in 8 MiB sequential blocks; return (sha256 hex, bytes). One fsync at the end."""
+    digest = hashlib.sha256()
+    sent = 0
+    rate = float(bwlimit or 0) * (1 << 20)
+    start = time.monotonic()
+    with open(src, "rb") as fin, layout.create_new(dest, "wb") as fout:
+        while True:
+            block = fin.read(COPY_BLOCK)
+            if not block:
+                break
+            fout.write(block)
+            digest.update(block)
+            sent += len(block)
+            if rate > 0:
+                wait = sent / rate - (time.monotonic() - start)
+                if wait > 0:
+                    time.sleep(wait)
+        fout.flush()
+        os.fsync(fout.fileno())
+    return digest.hexdigest(), sent
+
+
+def _members_of(path: Path) -> List[Tuple[str, int, int]]:
+    with zipfile.ZipFile(path, "r") as zf:
+        return [(i.filename, int(i.file_size), int(i.CRC)) for i in zf.infolist()]
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            block = fh.read(COPY_BLOCK)
+            if not block:
+                break
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _remote_problem(staged: Path, remote: Path, mode: str, digest: str) -> Optional[str]:
+    """None when the network copy matches the verified staging zip, else a fixed reason string."""
+    try:
+        if remote.stat().st_size != staged.stat().st_size:
+            return "remote_size_mismatch"
+        if mode == "full":
+            if _sha256_file(remote) != digest:
+                return "remote_digest_mismatch"
+            return None
+        try:
+            members = _members_of(remote)
+        except (zipfile.BadZipFile, EOFError, ValueError):
+            return "remote_unreadable_zip"
+        if members != _members_of(staged):
+            return "remote_members_mismatch"
+    except OSError:
+        return "remote_unreadable_zip"
+    return None
+
+
+def stage_verify_copy(
+    raw_path: Path,
+    partial: Path,
+    *,
+    key: str,
+    raw_bytes: int,
+    options: Optional[WriteOptions] = None,
+    reporter: Optional[ProgressReporter] = None,
+) -> VerifyResult:
+    """Build the zip in local staging, content-verify it there, then copy it once to `partial`.
+
+    Nothing reaches the archive root before the local content verify passed. The staging file is always
+    removed. On a failed local verify or a failed remote check the result is not ok; the caller removes
+    `partial` (it exists only after a failed remote check). Raises StagingSpaceError (nothing written) when
+    staging has less free space than the raw folder.
+    """
+    opts = options or WriteOptions()
+    opts.check()
+    sdir = staging_dir(opts)
+    sdir.mkdir(parents=True, exist_ok=True)
+    free = shutil.disk_usage(str(sdir)).free
+    if free < raw_bytes:
+        raise StagingSpaceError(
+            "not enough free space in the staging folder %s (need %d bytes, %d free); nothing was written; "
+            "use --staging DIR or %s" % (sdir, raw_bytes, free, STAGING_ENV)
+        )
+    with tempfile.TemporaryDirectory(prefix="brkraw-backup-", dir=str(sdir)) as tmp:
+        staged = Path(tmp) / ("%s.zip" % key)
+        write_zip(raw_path, staged, root_name=key, reporter=reporter,
+                  compresslevel=opts.compresslevel, store=opts.store)
+        res = verify_archive(staged, raw_path, level="content")
+        if not res.ok:
+            return res
+        if reporter:
+            reporter(1, 1, "zip:copy")
+        digest, _sent = _copy_paced(staged, partial, opts.bwlimit)
+        bad = _remote_problem(staged, partial, opts.remote_verify, digest)
+        if bad:
+            return VerifyResult(ok=False, level="content", reasons=[bad], checked_at=res.checked_at)
+        res.details["staged"] = True
+        res.details["remote_verify"] = opts.remote_verify
+        return res
 
 
 def _place_new(partial: Path, dest: Path) -> None:
@@ -342,7 +504,11 @@ def _note_backup(
         model.observe_raw(entry, str(raw_path), present=True, fingerprint=fp, now=now)
     model.observe_archive(entry, [str(archive)], now=now)
     fp_value = fp.value if (fp is not None and res.level == "content") else None
-    model.record_check(entry, res.as_record(archive, raw_fingerprint=fp_value))
+    check = res.as_record(archive, raw_fingerprint=fp_value)
+    if res.details.get("staged"):
+        check["local"] = "content"
+        check["remote"] = res.details.get("remote_verify")
+    model.record_check(entry, check)
     model.record_backup(entry, str(archive), by, **fields)
     model.reset_issues(entry)
 
@@ -356,6 +522,7 @@ def create_one(
     *,
     dry_run: bool,
     reporter: Optional[ProgressReporter] = None,
+    options: Optional[WriteOptions] = None,
 ) -> OpResult:
     assert t.raw_path is not None
     dest = archive_root / ("%s.zip" % t.key)
@@ -371,17 +538,22 @@ def create_one(
         return OpResult(t.key, False, "raw folder could not be read (%s); nothing created" % type(exc).__name__)
     raw_path = t.raw_path
     try:
-        write_zip(t.raw_path, partial, root_name=t.key, reporter=reporter)
-        res = verify_archive(partial, t.raw_path, level="content")
+        res = stage_verify_copy(t.raw_path, partial, key=t.key, raw_bytes=fp.bytes, options=options,
+                                reporter=reporter)
         if not res.ok:
-            partial.unlink()
-            return OpResult(t.key, False, "new archive failed content verify: %s" % res.reason, verify=res)
+            if partial.exists():
+                partial.unlink()
+            what = "network copy failed its check" if res.reason and res.reason.startswith("remote_") \
+                else "new archive failed content verify"
+            return OpResult(t.key, False, "%s: %s" % (what, res.reason), verify=res)
         _place_new(partial, dest)
 
         def update(entry: Dict[str, Any]) -> None:
             _note_backup(entry, "create", raw_path, dest, res, fp)
 
         record(t.key, update)
+    except StagingSpaceError as exc:
+        return OpResult(t.key, False, "create failed (%s)" % exc)
     except Exception as exc:  # one KEY failing never stops the others; its .partial goes away
         try:
             partial.unlink()
@@ -394,7 +566,8 @@ def create_one(
         else:
             why = "%s: %s" % (type(exc).__name__, exc)
         return OpResult(t.key, False, "create failed (%s); %s removed" % (why, partial.name))
-    return OpResult(t.key, True, "created %s (content verified)" % dest.name, verify=res, archive_path=dest)
+    return OpResult(t.key, True, "created %s (content verified locally; remote check: %s)"
+                    % (dest.name, res.details.get("remote_verify", "light")), verify=res, archive_path=dest)
 
 
 # --- repair ------------------------------------------------------------------
@@ -445,6 +618,7 @@ def repair_one(
     *,
     dry_run: bool,
     reporter: Optional[ProgressReporter] = None,
+    options: Optional[WriteOptions] = None,
 ) -> OpResult:
     assert t.archive_path is not None
     partial = layout.partial_path(archive_root, t.key)
@@ -477,12 +651,13 @@ def repair_one(
     if not _reached(journal, REPAIR_STEPS, "replaced"):
         assert t.raw_path is not None
         fp = raw_fingerprint(t.raw_path)
-        write_zip(t.raw_path, partial, root_name=t.key, reporter=reporter)
-        if not at_trash:  # never move a journal back from trash_copied
+        res = stage_verify_copy(t.raw_path, partial, key=t.key, raw_bytes=fp.bytes, options=options,
+                                reporter=reporter)
+        if res.ok and not at_trash:  # never move a journal back from trash_copied
             _step(archive_root, journal, "partial_written")
-        res = verify_archive(partial, t.raw_path, level="content")
         if not res.ok:
-            partial.unlink()
+            if partial.exists():
+                partial.unlink()
             if at_trash:
                 holder = _holder(archive, old_trash)
                 return OpResult(

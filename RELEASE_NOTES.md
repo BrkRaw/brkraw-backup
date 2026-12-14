@@ -1,3 +1,7 @@
+# Unreleased
+
+- New: lighter `create` and `repair` toward a network archive folder. The zip is built and content-checked in a local staging folder (`--staging`, `BRKRAW_BACKUP_STAGING`, free-space check), copied once sequentially (`--bwlimit`), and the copy is checked with `--remote-verify light|full`. New `--compresslevel 0-9` and `--store`. Defaults keep the archive members and CRCs unchanged. See "Network destinations" in the README.
+
 # Release v0.3.0
 
 Date: unreleased

@@ -162,6 +162,30 @@ the exit code is 1 if any KEY failed. Files dated before 1980 are stored with th
 zip minimum date (verify compares the stored CRC, not the date). A broken symlink
 or an unreadable file fails that KEY with `unreadable_raw_file:<relpath>`.
 
+### Network destinations
+
+When the archive folder is on a network drive, `create` (and `repair`, which also writes a new archive) does not build the zip on the drive. Each KEY goes through these steps:
+
+1. Staging. The zip is built in a local staging folder: `--staging DIR`, else the environment variable `BRKRAW_BACKUP_STAGING`, else the system temp folder. Before writing, the free space there is checked against the raw folder size; if it is too small that KEY fails with a clear message and nothing is written (there is no fallback to writing on the drive). The staging file is always removed, also after an error or Ctrl-C.
+2. Local content check. The staging zip is checked at `content` level against the raw folder. A failed check leaves nothing on the network.
+3. One sequential copy to `<KEY>.zip.partial` in the archive folder (8 MiB blocks, one fsync at the end), then it is put in place as `<KEY>.zip`. An existing archive is never overwritten.
+4. Remote check of the copy, `--remote-verify light|full` (default `light`). `light` compares the file size and the zip directory (members, sizes, CRCs) with the checked staging zip; it reads only the end of the file. `full` reads the copy back once and compares its sha256 with the one computed while copying. The registry check record stores what was done (local content check plus remote light or full), so `status` stays truthful.
+
+Options (on `create` and `repair`):
+
+| Option | Meaning | Default |
+| --- | --- | --- |
+| `--staging DIR` | Local folder for building and checking the zip. Needs free space for the raw folder. | `$BRKRAW_BACKUP_STAGING`, else system temp |
+| `--remote-verify light\|full` | Check of the copy in the archive folder. | `light` |
+| `--bwlimit MB/S` | Limit the copy to the archive folder to this many MB/s (0 = unlimited). | `0` |
+| `--compresslevel 0-9` | Deflate level. | `6` (same members and CRCs as before) |
+| `--store` | Store files without compression; overrides `--compresslevel`. | off |
+
+```bash
+brkraw backup create --staging /scratch/stage --bwlimit 20 --remote-verify full
+brkraw backup create --store     # fast, larger archives
+```
+
 ### `verify`
 
 ```bash
@@ -200,9 +224,12 @@ brkraw backup repair S1 --path S1.zip   # when S1 has two archives
 For each KEY, in this order, with a journal in
 `<archive>/.brkraw-backup-journal/<KEY>.json`:
 
-1. write `<KEY>.zip.partial` from the raw folder;
-2. check it at `content` level (if it fails, the partial file is removed and the
-   old archive stays as it was);
+1. build the zip in local staging (not on the archive drive) and check it there
+   at `content` level; if the check fails, the staged file is removed and the
+   old archive stays as it was;
+2. copy the checked zip once to `<KEY>.zip.partial` in the archive folder and
+   check that copy again (`--remote-verify`); if this fails, the partial file is
+   removed and the old archive stays as it was;
 3. put a copy of the old archive in `<archive>/.brkraw-backup-trash/<KEY>/<UTC time>/`
    (a hard link on the same disk, otherwise a copy that is compared byte by byte);
 4. replace the archive with the new file in one step (`os.replace`).
