@@ -1,3 +1,12 @@
+# Release v0.4.0
+
+Date: 2026-12-14
+Lighter archiving toward network folders, and `create` is renamed to `archive`.
+
+- New: lighter `archive` and `repair` toward a network archive folder. The zip is built and content-checked in a local staging folder (`--staging`, `BRKRAW_BACKUP_STAGING`, free-space check), copied once sequentially (`--bwlimit`), and the copy is checked with `--remote-verify light|full`. New `--compresslevel 0-9` and `--store`. Defaults keep the archive members and CRCs unchanged. See "Network destinations" in the README.
+- Change: `create` is renamed to `archive`. `create` stays as a deprecated alias with the same behaviour and exit codes; it prints one line to stderr and will be removed in a future release.
+- No registry migration is needed: the registry stays at version 2 and 0.3.0 registries are read as they are.
+
 # Release v0.3.0
 
 Date: unreleased

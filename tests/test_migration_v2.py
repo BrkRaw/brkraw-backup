@@ -332,7 +332,7 @@ def test_an_action_on_one_key_also_converts(env):
     F.make_study(env.raw, "S1")
     path = write_v1(env, v1_registry({"OLD": v1_row("OLD", raw_present=False, arc_present=False, status="UNKNOWN")}))
     original = path.read_bytes()
-    assert bk(env, "create", "S1") == 0
+    assert bk(env, "archive", "S1") == 0
     assert (env.arc / V1_COPY).read_bytes() == original
     reg = json.loads(path.read_text())
     assert reg["version"] == 2 and set(reg["datasets"]) == {"OLD", "S1"}
@@ -429,7 +429,7 @@ def test_a_newer_registry_stops_every_command_without_changes(env):
     before = state(env.tmp)
     assert bk(env, "status") == 2
     assert bk(env, "status", "--scan") == 2
-    assert bk(env, "create") == 2
+    assert bk(env, "archive") == 2
     assert bk(env, "migrate", "--to-v2") == 2
     assert state(env.tmp) == before
 

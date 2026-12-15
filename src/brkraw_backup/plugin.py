@@ -296,6 +296,40 @@ def _add_path_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--dry-run", action="store_true", help="Show what would happen; change nothing.")
 
 
+def _add_write_args(parser: argparse.ArgumentParser) -> None:
+    g = parser.add_argument_group("writing archives (network destinations)")
+    g.add_argument(
+        "--staging", metavar="DIR",
+        help="Local folder where the zip is built and verified before one copy to the archive folder "
+             "(default: $%s, else the system temp folder). Needs free space for the raw folder." % actions.STAGING_ENV,
+    )
+    g.add_argument(
+        "--bwlimit", type=float, default=0.0, metavar="MB/S",
+        help="Limit the copy to the archive folder to this many MB/s (0 = unlimited, default).",
+    )
+    g.add_argument(
+        "--compresslevel", type=int, default=actions.DEFAULT_COMPRESSLEVEL, choices=range(0, 10), metavar="0-9",
+        help="Deflate level 0..9 (default: %d)." % actions.DEFAULT_COMPRESSLEVEL,
+    )
+    g.add_argument("--store", action="store_true", help="Store files without compression (overrides --compresslevel).")
+    g.add_argument(
+        "--remote-verify", choices=list(actions.REMOTE_MODES), default="light",
+        help="Check of the copy in the archive folder: light = size and zip directory (default); "
+             "full = read it back once and compare sha256. The zip content is always verified locally first.",
+    )
+
+
+def _write_options(args: argparse.Namespace) -> "actions.WriteOptions":
+    staging = getattr(args, "staging", None)
+    return actions.WriteOptions(
+        staging=Path(staging) if staging else None,
+        bwlimit=float(getattr(args, "bwlimit", 0.0) or 0.0),
+        compresslevel=int(getattr(args, "compresslevel", actions.DEFAULT_COMPRESSLEVEL)),
+        store=bool(getattr(args, "store", False)),
+        remote_verify=str(getattr(args, "remote_verify", "light")),
+    )
+
+
 def _add_migrate_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("raw_root", nargs="?", help="Directory containing raw datasets (subdirs).")
     parser.add_argument("archive_root", nargs="?", help="Directory to store dataset zip archives.")
@@ -455,8 +489,17 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+_CREATE_DEPRECATION = "brkraw backup: 'create' is renamed to 'archive'; 'create' will be removed in a future release."
+
+
+def cmd_create_alias(args: argparse.Namespace) -> int:
+    """Deprecated name of `archive`: one stderr line, then the same behaviour and exit codes."""
+    print(_CREATE_DEPRECATION, file=sys.stderr)
+    return cmd_archive(args)
+
+
 @_guard
-def cmd_create(args: argparse.Namespace) -> int:
+def cmd_archive(args: argparse.Namespace) -> int:
     _banner()
     try:
         raw_root, archive_root = _paths(args, need_raw=True)
@@ -473,7 +516,7 @@ def cmd_create(args: argparse.Namespace) -> int:
     else:
         targets = actions.plan_create_all(raw_root, archive_root)
     if not targets:
-        logger.info("Nothing to create: every raw dataset already has an archive.")
+        logger.info("Nothing to archive: every raw dataset already has an archive.")
         return 0
 
     registry_path = archive_root / args.registry
@@ -481,8 +524,14 @@ def cmd_create(args: argparse.Namespace) -> int:
     record = _recorder(registry, registry_path, dry_run=args.dry_run)
     failed = 0
     reporter, done = _make_progress(args)
+    options = _write_options(args)
+    try:
+        options.check()
+    except ValueError as exc:
+        logger.error("%s", exc)
+        return 2
     for t in targets:
-        res = actions.create_one(t, archive_root, record, dry_run=args.dry_run, reporter=reporter)
+        res = actions.create_one(t, archive_root, record, dry_run=args.dry_run, reporter=reporter, options=options)
         if res.ok and t.skip == actions.NOT_A_DATASET:
             logger.warning("%s: skipped, %s", t.key, t.skip)
         elif res.ok:
@@ -610,12 +659,18 @@ def _run_changes(args: argparse.Namespace, op: str) -> int:
     registry = load_registry(registry_path)
     record = _recorder(registry, registry_path, dry_run=args.dry_run)
     reporter, done = _make_progress(args)
+    options = _write_options(args)
+    try:
+        options.check()
+    except ValueError as exc:
+        logger.error("%s", exc)
+        return 2
     for t in targets:
         if op == "remove" and t.raw_path is None and not args.dry_run:
             logger.warning("%s: raw folder is missing; the trash copy will be the only copy.", t.key)
         try:
             if op == "repair":
-                res = actions.repair_one(t, archive_root, record, dry_run=args.dry_run, reporter=reporter)
+                res = actions.repair_one(t, archive_root, record, dry_run=args.dry_run, reporter=reporter, options=options)
             else:
                 res = actions.remove_one(t, archive_root, record, dry_run=args.dry_run)
         except Exception as exc:  # the journal stays; the next run finishes the work
@@ -884,7 +939,7 @@ Archive raw ParaVision study folders as zip files and keep them verified.
 main commands:
   status    show where each dataset is, what the archive was proven to hold and what to do next
             (--scan looks again, --issues shows what needs a fix)
-  create    make archives for raw folders that have none (never touches an existing archive)
+  archive   zip, check and record raw folders that have no archive (never touches an existing archive)
   verify    check archives: --level list | crc (default) | content
   repair    rebuild one archive from raw, keeping the old one in the trash
   remove    move an archive into the trash
@@ -914,10 +969,18 @@ def register(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[na
     st.add_argument("--status", help="Filter by what to do next (comma-separated): %s." % ", ".join(model.NEXT_TOKENS))
     st.set_defaults(func=cmd_status, parser=st)
 
-    cr = sub.add_parser("create", help="Create archives for raw folders without one (never changes an existing archive).")
+    cr = sub.add_parser("archive", help="Archive raw folders without an archive: zip, check and record them (never changes an existing archive).")
     cr.add_argument("keys", nargs="*", metavar="KEY", help="Only these raw folders (default: every raw folder without an archive).")
     _add_path_args(cr)
-    cr.set_defaults(func=cmd_create, parser=cr)
+    _add_write_args(cr)
+    cr.set_defaults(func=cmd_archive, parser=cr)
+
+    # Deprecated alias of `archive`: callable, but without a help entry so it is not listed.
+    ca = sub.add_parser("create")
+    ca.add_argument("keys", nargs="*", metavar="KEY")
+    _add_path_args(ca)
+    _add_write_args(ca)
+    ca.set_defaults(func=cmd_create_alias, parser=ca)
 
     ve = sub.add_parser("verify", help="Verify archives (list, crc or content).")
     ve.add_argument("keys", nargs="*", metavar="KEY", help="Archives to verify.")
@@ -933,6 +996,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[na
     rp.add_argument("keys", nargs="*", metavar="KEY", help="Archives to rebuild (at least one).")
     rp.add_argument("--path", help="Which archive to use when a KEY has two.")
     _add_path_args(rp)
+    _add_write_args(rp)
     rp.set_defaults(func=cmd_repair, parser=rp)
 
     rm = sub.add_parser("remove", help="Move archives into the trash (nothing is deleted).")
