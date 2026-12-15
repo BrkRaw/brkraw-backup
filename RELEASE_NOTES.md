@@ -1,3 +1,16 @@
+# Release v0.4.1
+
+Date: 2026-12-15
+
+Default bandwidth limit for archive writes.
+
+- Change: the copy to the archive folder is now limited to 5 MB/s by default (it was unlimited), so a long copy does not stall the network. Use `--bwlimit 0` for the old unlimited behaviour (8 MiB blocks, one fsync at the end). With a limit, blocks are at most 128 KiB, paced without catch-up bursts, and fsynced after each block.
+- New: `--bwlimit-mbps N` on `archive`, `create` and `repair` (decimal megabits per second; cannot be combined with `--bwlimit`; 0 = unlimited).
+- New: config setting `backup.bwlimit_mbps`. Order: command line (zero included), then config, then the 5 MB/s default.
+- New: the notice of the run and `--dry-run` show the rate in MB/s and Mbps and its source; a transfer summary (totals only) is printed after a run that sent data.
+- The limit also applies to `--remote-verify full` and to the trash copy of `repair` on drives without hard links. The `verify` command is not limited.
+- Archive bytes, checks, exit codes and the registry format are unchanged.
+
 # Release v0.4.0
 
 Date: 2026-12-14

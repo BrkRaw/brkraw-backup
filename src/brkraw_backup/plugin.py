@@ -27,7 +27,10 @@ from .core import (
     update_registry,
 )
 from .fingerprint import raw_fingerprint
+
 from .verify import LEVELS, verify_archive
+
+CONFIG_BWLIMIT_KEY = "bwlimit_mbps"
 
 logger = logging.getLogger("brkraw")
 
@@ -296,6 +299,20 @@ def _add_path_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--dry-run", action="store_true", help="Show what would happen; change nothing.")
 
 
+def _bwlimit_arg(text: str) -> float:
+    try:
+        return actions.check_bwlimit(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc))
+
+
+def _mbps_arg(text: str) -> float:
+    try:
+        return actions.check_mbps(text, "--bwlimit-mbps")
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc))
+
+
 def _add_write_args(parser: argparse.ArgumentParser) -> None:
     g = parser.add_argument_group("writing archives (network destinations)")
     g.add_argument(
@@ -303,9 +320,16 @@ def _add_write_args(parser: argparse.ArgumentParser) -> None:
         help="Local folder where the zip is built and verified before one copy to the archive folder "
              "(default: $%s, else the system temp folder). Needs free space for the raw folder." % actions.STAGING_ENV,
     )
-    g.add_argument(
-        "--bwlimit", type=float, default=0.0, metavar="MB/S",
-        help="Limit the copy to the archive folder to this many MB/s (0 = unlimited, default).",
+    lim = g.add_mutually_exclusive_group()
+    lim.add_argument(
+        "--bwlimit", type=_bwlimit_arg, default=None, metavar="MB/S",
+        help="Limit the copy to the archive folder to this many MB/s, 1 MB = 2**20 bytes (default: config "
+             "backup.bwlimit_mbps, else %g; 0 = unlimited)." % actions.DEFAULT_BWLIMIT,
+    )
+    lim.add_argument(
+        "--bwlimit-mbps", dest="bwlimit_mbps", type=_mbps_arg, default=None, metavar="N",
+        help="The same limit in megabits per second (1 Mbps = 1,000,000 bit/s; 0 = unlimited). "
+             "Cannot be combined with --bwlimit.",
     )
     g.add_argument(
         "--compresslevel", type=int, default=actions.DEFAULT_COMPRESSLEVEL, choices=range(0, 10), metavar="0-9",
@@ -319,15 +343,81 @@ def _add_write_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _config_limit(root: Optional[str]) -> Optional[float]:
+    """backup.bwlimit_mbps of the config as MB/s (None when not set); ValueError naming the setting when invalid."""
+    cfg = config_core.resolve_config(root=root)
+    backup_cfg = cfg.get("backup") if isinstance(cfg, dict) else None
+    if not isinstance(backup_cfg, dict):
+        return None
+    value = backup_cfg.get(CONFIG_BWLIMIT_KEY)
+    if value is None:
+        return None
+    return actions.mbps_to_mb(actions.check_mbps(value, "backup." + CONFIG_BWLIMIT_KEY))
+
+
 def _write_options(args: argparse.Namespace) -> "actions.WriteOptions":
+    """Options of this run. The limit: command line (zero included) > config backup.bwlimit_mbps > default.
+
+    Raises ValueError (naming the setting) for a bad config value; call before anything is written.
+    """
     staging = getattr(args, "staging", None)
+    cli_mb = getattr(args, "bwlimit", None)
+    cli_mbps = getattr(args, "bwlimit_mbps", None)
+    if cli_mb is not None and cli_mbps is not None:
+        raise ValueError("--bwlimit and --bwlimit-mbps cannot be used together")
+    if cli_mb is not None:
+        limit, source = float(cli_mb), "command line"
+    elif cli_mbps is not None:
+        limit, source = actions.mbps_to_mb(float(cli_mbps)), "command line"
+    else:
+        cfg_limit = _config_limit(getattr(args, "root", None))
+        if cfg_limit is not None:
+            limit, source = cfg_limit, "config"
+        else:
+            limit, source = actions.DEFAULT_BWLIMIT, "default"
     return actions.WriteOptions(
         staging=Path(staging) if staging else None,
-        bwlimit=float(getattr(args, "bwlimit", 0.0) or 0.0),
+        bwlimit=limit,
+        source=source,
         compresslevel=int(getattr(args, "compresslevel", actions.DEFAULT_COMPRESSLEVEL)),
         store=bool(getattr(args, "store", False)),
         remote_verify=str(getattr(args, "remote_verify", "light")),
     )
+
+
+def _rate_text(mb: float) -> str:
+    if not float(mb or 0) > 0:
+        return "unlimited"
+    return "%.4g MB/s (%.1f Mbps)" % (mb, actions.mb_to_mbps(mb))
+
+
+def _announce_limit(options: "actions.WriteOptions", args: argparse.Namespace) -> None:
+    """One stderr line per run (also for a dry run): the effective rate and where it came from."""
+    prefix = "Dry run: " if getattr(args, "dry_run", False) else ""
+    hint = ("--bwlimit 0 or --bwlimit-mbps 0 = unlimited; the config setting is backup.bwlimit_mbps")
+    if float(options.bwlimit or 0) > 0:
+        print("%sCopy to the archive folder is limited to %s, set by %s (%s)."
+              % (prefix, _rate_text(options.bwlimit), options.source, hint), file=sys.stderr)
+    else:
+        print("%sCopy to the archive folder is unlimited, set by %s (%s)." % (prefix, options.source, hint),
+              file=sys.stderr)
+
+
+def _print_summary(options: "actions.WriteOptions") -> None:
+    """One stderr summary of what was sent. Totals only; nothing when nothing was sent (or a dry run)."""
+    st = options.stats
+    if st.sent_bytes <= 0:
+        return
+    secs = max(st.send_seconds, 1e-9)
+    mb_s = st.sent_bytes / (1 << 20) / secs
+    waited = st.wait_seconds
+    line = ("Transfer summary: sent %d bytes (%.2f MB) in %.1f s = %.2f MB/s (%.1f Mbps); "
+            "waiting for the limit %.1f s; configured limit: %s (%s)"
+            % (st.sent_bytes, st.sent_bytes / (1 << 20), st.send_seconds, mb_s, actions.mb_to_mbps(mb_s),
+               waited, _rate_text(options.bwlimit), options.source))
+    if st.read_bytes > 0:
+        line += "; read back for checks %d bytes (not counted as sent)" % st.read_bytes
+    print(line + ".", file=sys.stderr)
 
 
 def _add_migrate_args(parser: argparse.ArgumentParser) -> None:
@@ -524,12 +614,13 @@ def cmd_archive(args: argparse.Namespace) -> int:
     record = _recorder(registry, registry_path, dry_run=args.dry_run)
     failed = 0
     reporter, done = _make_progress(args)
-    options = _write_options(args)
     try:
+        options = _write_options(args)
         options.check()
     except ValueError as exc:
         logger.error("%s", exc)
         return 2
+    _announce_limit(options, args)
     for t in targets:
         res = actions.create_one(t, archive_root, record, dry_run=args.dry_run, reporter=reporter, options=options)
         if res.ok and t.skip == actions.NOT_A_DATASET:
@@ -542,6 +633,7 @@ def cmd_archive(args: argparse.Namespace) -> int:
             if res.verify is not None:
                 _log_verify(t.key, res.verify)
     done()
+    _print_summary(options)
     return 1 if failed else 0
 
 
@@ -659,12 +751,16 @@ def _run_changes(args: argparse.Namespace, op: str) -> int:
     registry = load_registry(registry_path)
     record = _recorder(registry, registry_path, dry_run=args.dry_run)
     reporter, done = _make_progress(args)
-    options = _write_options(args)
-    try:
-        options.check()
-    except ValueError as exc:
-        logger.error("%s", exc)
-        return 2
+    if op == "repair":
+        try:
+            options = _write_options(args)
+            options.check()
+        except ValueError as exc:
+            logger.error("%s", exc)
+            return 2
+        _announce_limit(options, args)
+    else:  # remove sends nothing: it neither reads nor checks the limit
+        options = actions.WriteOptions()
     for t in targets:
         if op == "remove" and t.raw_path is None and not args.dry_run:
             logger.warning("%s: raw folder is missing; the trash copy will be the only copy.", t.key)
@@ -675,6 +771,7 @@ def _run_changes(args: argparse.Namespace, op: str) -> int:
                 res = actions.remove_one(t, archive_root, record, dry_run=args.dry_run)
         except Exception as exc:  # the journal stays; the next run finishes the work
             done()
+            _print_summary(options)
             logger.error("%s: %s stopped: %s", t.key, op, exc)
             logger.error("The journal was kept. Run `brkraw backup %s %s` again to finish.", op, t.key)
             rest = [x.key for x in targets[targets.index(t) + 1:]]
@@ -683,6 +780,7 @@ def _run_changes(args: argparse.Namespace, op: str) -> int:
             return 1
         if not res.ok:
             done()
+            _print_summary(options)
             logger.error("%s: %s", t.key, res.message)
             if res.verify is not None:
                 _log_verify(t.key, res.verify)
@@ -692,6 +790,7 @@ def _run_changes(args: argparse.Namespace, op: str) -> int:
             return 1
         logger.info("%s: %s", t.key, res.message)
     done()
+    _print_summary(options)
     return 0
 
 
@@ -930,6 +1029,12 @@ def cmd_about(args: argparse.Namespace) -> int:
     raw_cfg, arc_cfg = _get_backup_paths_from_config(root=getattr(args, "root", None))
     logger.info("config backup.rawdata: %s", raw_cfg or "-")
     logger.info("config backup.archive: %s", arc_cfg or "-")
+    try:
+        cfg_limit = _config_limit(getattr(args, "root", None))
+        shown = "-" if cfg_limit is None else "%g Mbps" % actions.mb_to_mbps(cfg_limit)
+    except ValueError as exc:
+        shown = "invalid (%s)" % exc
+    logger.info("config backup.%s: %s", CONFIG_BWLIMIT_KEY, shown)
     return 0
 
 

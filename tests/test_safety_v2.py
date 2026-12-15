@@ -209,11 +209,11 @@ def test_repair_names_the_trash_generation_in_the_journal_first(env, monkeypatch
     real = actions._trash_copy
     seen = {}
 
-    def spy(archive, archive_root, gen):
+    def spy(archive, archive_root, gen, **kw):
         j = layout.read_journal(archive_root, "S1")
         seen["journal"] = j["trash_path"]
         seen["existed"] = Path(j["trash_path"]).parent.exists()
-        return real(archive, archive_root, gen)
+        return real(archive, archive_root, gen, **kw)
 
     monkeypatch.setattr(actions, "_trash_copy", spy)
     assert bk(env, "repair", "S1") == 0

@@ -170,7 +170,7 @@ When the archive folder is on a network drive, `archive` (and `repair`, which al
 
 1. Staging. The zip is built in a local staging folder: `--staging DIR`, else the environment variable `BRKRAW_BACKUP_STAGING`, else the system temp folder. Before writing, the free space there is checked against the raw folder size; if it is too small that KEY fails with a clear message and nothing is written (there is no fallback to writing on the drive). The staging file is always removed, also after an error or Ctrl-C.
 2. Local content check. The staging zip is checked at `content` level against the raw folder. A failed check leaves nothing on the network.
-3. One sequential copy to `<KEY>.zip.partial` in the archive folder (8 MiB blocks, one fsync at the end), then it is put in place as `<KEY>.zip`. An existing archive is never overwritten.
+3. One sequential copy to `<KEY>.zip.partial` in the archive folder (paced by default, see "Bandwidth limit" below), then it is put in place as `<KEY>.zip`. An existing archive is never overwritten.
 4. Remote check of the copy, `--remote-verify light|full` (default `light`). `light` compares the file size and the zip directory (members, sizes, CRCs) with the checked staging zip; it reads only the end of the file. `full` reads the copy back once and compares its sha256 with the one computed while copying. The registry check record stores what was done (local content check plus remote light or full), so `status` stays truthful.
 
 Options (on `archive` and `repair`):
@@ -179,14 +179,40 @@ Options (on `archive` and `repair`):
 | --- | --- | --- |
 | `--staging DIR` | Local folder for building and checking the zip. Needs free space for the raw folder. | `$BRKRAW_BACKUP_STAGING`, else system temp |
 | `--remote-verify light\|full` | Check of the copy in the archive folder. | `light` |
-| `--bwlimit MB/S` | Limit the copy to the archive folder to this many MB/s (0 = unlimited). | `0` |
+| `--bwlimit MB/S` | Limit the copy to the archive folder to this many MB/s (1 MB = 2**20 bytes; 0 = unlimited). | `5` |
+| `--bwlimit-mbps N` | The same limit in decimal megabits per second (N * 1,000,000 / 8 bytes/s). Cannot be combined with `--bwlimit`. 0 = unlimited. | from config, else 5 MB/s |
 | `--compresslevel 0-9` | Deflate level. | `6` (same members and CRCs as before) |
 | `--store` | Store files without compression; overrides `--compresslevel`. | off |
 
 ```bash
 brkraw backup archive --staging /scratch/stage --bwlimit 20 --remote-verify full
+brkraw backup archive --bwlimit-mbps 40   # about 4.8 MB/s
+brkraw backup archive --bwlimit 0         # unlimited
 brkraw backup archive --store     # fast, larger archives
 ```
+
+#### Bandwidth limit
+
+Since 0.4.1 the copy to the archive folder is limited to 5 MB/s (about 42 Mbps) by default, so a long copy does not fill the network card and stall the network. `--bwlimit 0` (or `--bwlimit-mbps 0`) lifts the limit.
+
+- Units: `--bwlimit MB/S` uses 1 MB = 2**20 bytes. `--bwlimit-mbps N` uses decimal megabits per second, so 50 Mbps is 6,250,000 bytes/s (about 5.96 MB/s). Give only one of the two; both together are refused. Negative, NaN and infinite values are refused before anything is written.
+- Config setting: `backup.bwlimit_mbps` in brkraw's `config.yaml`, same unit and rules as `--bwlimit-mbps`. A value that is not a number is refused with the setting's name. `init` and the save-paths prompt keep it, and `about` shows it.
+
+```yaml
+backup:
+  bwlimit_mbps: 40
+```
+
+- Order: command line (an explicit 0 included) beats the config setting, which beats the built-in 5 MB/s. A command-line `--bwlimit 0` therefore lifts a limit set in the config for one run.
+- Notice: `archive` and `repair` print the rate in use once per run (not once per KEY), in MB/s and Mbps, with its source (command line, config or default), or "unlimited". `--dry-run` prints the same line.
+- How it paces: with a limit, the copy is written in small blocks (at most 128 KiB; about 102 KiB at 5 MB/s). The run waits for its turn before each block, and each block is flushed and fsynced. The starts of blocks are spaced by block size / rate, so a slow drive still reaches the set rate. Time lost in a stall is not made up afterwards: in any time window the data sent stays within rate * window plus 256 KiB. One pacer serves every KEY of the run. With `--bwlimit 0` the old path is used: 8 MiB blocks and one fsync at the end.
+- Which steps are limited: the copy to the archive folder, the read-back of `--remote-verify full`, the trash copy of `repair` on drives without hard links and its byte-for-byte comparison, and the comparison of an interrupted `repair`. Not limited: the `verify` command (it reads the archive at full speed), the local staging build and local checks, and `remove`. Two commands running at once each have their own limit.
+- Summary: after an `archive` or `repair` run that sent data (also when some KEYs failed; not for a dry run or when nothing was sent) one line gives totals only: bytes sent, time spent sending, effective MB/s and Mbps, time waiting for the limit and the configured rate. Read-back bytes are counted apart from bytes sent. No KEY, path or patient identifier is printed.
+- Example copy time: at 5 MB/s, 1 GiB takes about 3.4 minutes and 10 GiB about 34 minutes. At `--bwlimit-mbps 40` the same 10 GiB takes about 36 minutes. This is the time of the copy only; staging and the checks come on top.
+- On a 100 Mbps link (at most about 12 MB/s) keep the limit at 40-50 Mbps.
+- Limits of the limiter: it limits what this program writes. SMB caching, protocol overhead and retransmits can change the rate on the wire, so it is no hard ceiling for the network card.
+
+Optional operator check (not run by us): on a disposable SMB folder, record one-second counters of the network card and the p50, p95 and maximum SSH round-trip time, once with the default limit and once with `--bwlimit 0`, and compare them.
 
 ### `verify`
 
