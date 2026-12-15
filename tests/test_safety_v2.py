@@ -61,7 +61,7 @@ def make(env, key="S1", scans=(1,)):
 
 def created(env, key="S1"):
     make(env, key)
-    assert bk(env, "create", key) == 0
+    assert bk(env, "archive", key) == 0
     return env.arc / ("%s.zip" % key)
 
 
@@ -91,7 +91,7 @@ def test_create_error_removes_partial_continues_and_exits_1(env, monkeypatch, ca
 
     monkeypatch.setattr(actions, "_place_new", place)
     with caplog.at_level(logging.INFO):
-        assert bk(env, "create") == 1
+        assert bk(env, "archive") == 1
     assert "disk full" in caplog.text
     assert not (env.arc / "S1.zip").exists()
     assert not layout.partial_path(env.arc, "S1").exists()
@@ -106,7 +106,7 @@ def test_create_unexpected_error_removes_partial(env, monkeypatch):
         raise RuntimeError("unexpected (simulated)")
 
     monkeypatch.setattr(actions, "verify_archive", boom)
-    assert bk(env, "create", "S1") == 1
+    assert bk(env, "archive", "S1") == 1
     assert not layout.partial_path(env.arc, "S1").exists()
     assert not (env.arc / "S1.zip").exists()
 
@@ -114,7 +114,7 @@ def test_create_unexpected_error_removes_partial(env, monkeypatch):
 def test_create_pre_1980_mtime_is_written_with_the_zip_minimum_date(env):
     study = make(env)
     os.utime(study / "1/method", (0, 0))                       # 1970
-    assert bk(env, "create", "S1") == 0
+    assert bk(env, "archive", "S1") == 0
     z = env.arc / "S1.zip"
     with zipfile.ZipFile(z) as zf:
         assert zf.getinfo("S1/1/method").date_time == (1980, 1, 1, 0, 0, 0)
@@ -127,7 +127,7 @@ def test_create_broken_symlink_fails_that_key_only(env, caplog):
     make(env, "S2")
     os.symlink(str(env.tmp / "nowhere"), study / "1" / "broken")
     with caplog.at_level(logging.INFO):
-        assert bk(env, "create") == 1
+        assert bk(env, "archive") == 1
     assert "unreadable_raw_file:1/broken" in caplog.text
     assert not (env.arc / "S1.zip").exists()
     assert not layout.partial_path(env.arc, "S1").exists()

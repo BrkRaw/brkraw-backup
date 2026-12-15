@@ -79,7 +79,7 @@ def make(env, key="S1", scans=(1,)):
 
 def created(env, key="S1", scans=(1,)):
     study = make(env, key, scans)
-    assert bk(env, "create", key) == 0
+    assert bk(env, "archive", key) == 0
     return study, env.arc / ("%s.zip" % key)
 
 
@@ -98,7 +98,7 @@ def test_create_all_missing_verifies_content_and_records_it(env, caplog):
     make(env, "S2", scans=(1, 2))
     raw_before = state(env.raw)
     with caplog.at_level(logging.INFO):
-        assert bk(env, "create") == 0
+        assert bk(env, "archive") == 0
     assert state(env.raw) == raw_before
     for key in ("S1", "S2"):
         z = env.arc / ("%s.zip" % key)
@@ -125,7 +125,7 @@ def test_create_fails_cleanly_when_raw_changes_during_verify(env, monkeypatch):
         return value
 
     monkeypatch.setattr(verify, "file_crc32", crc_then_edit)
-    assert bk(env, "create", "S1") == 1
+    assert bk(env, "archive", "S1") == 1
     assert [p.name for p in env.arc.iterdir()] in ([], [".brkraw-backup-registry.json"])
 
 
@@ -136,7 +136,7 @@ def test_choi_partial_link_never_writes_through(env):
     raw_b = state(env.raw)
     victim = study / "1/acqp"
     (env.arc / "S1.zip.partial").symlink_to(victim)
-    assert bk(env, "create", "S1") == 0
+    assert bk(env, "archive", "S1") == 0
     assert state(env.raw) == raw_b
     _, z = study, env.arc / "S1.zip"
     os.link(victim, env.arc / "S1.zip.partial")                # hard link this time
@@ -152,12 +152,12 @@ def test_choi_registry_and_archive_places_are_kept_apart_from_raw(env):
     raw_b = state(env.raw)
     for reg in ("../raw/S1/subject", str(study / "subject"), "sub/x.json", ".."):
         assert bk(env, "status", "--scan", "--registry", reg) == 2
-        assert bk(env, "create", "--registry", reg) == 2
+        assert bk(env, "archive", "--registry", reg) == 2
     inside = SimpleNamespace(tmp=env.tmp, raw=env.raw, arc=study, cfg=env.cfg)
-    assert bk(inside, "create") == 2
+    assert bk(inside, "archive") == 2
     assert bk(inside, "status", "--scan") == 2
     same = SimpleNamespace(tmp=env.tmp, raw=env.raw, arc=env.raw, cfg=env.cfg)
-    assert bk(same, "create") == 2
+    assert bk(same, "archive") == 2
     assert state(env.raw) == raw_b
 
 
@@ -393,7 +393,7 @@ def test_t5_unknown_names_change_nothing(env):
     assert bk(env, "remove", "NOPE") == 2
     assert bk(env, "purge", "S1", "--yes") == 2              # nothing in the trash for S1
     assert bk(env, "verify", "NOPE") == 2
-    assert bk(env, "create", "NOPE") == 2
+    assert bk(env, "archive", "NOPE") == 2
     assert bk(env, "repair") == 2                            # no all-targets default
     assert bk(env, "remove") == 2
     assert bk(env, "purge", "--yes") == 2
@@ -408,7 +408,7 @@ def test_t5_two_archives_for_one_key(env, caplog):
     assert model.row_state(entry).next == "FIX:duplicate_archive" and "duplicate_archive" in entry["issues"]
     before = state(env.tmp)
     with caplog.at_level(logging.INFO):
-        assert bk(env, "create", "S1") == 2
+        assert bk(env, "archive", "S1") == 2
         assert bk(env, "repair", "S1") == 2
         assert bk(env, "remove", "S1") == 2
         assert bk(env, "verify", "S1") == 2
@@ -448,7 +448,7 @@ def test_t6_choose_from_list_has_no_old_names(capsys):
     err = capsys.readouterr().err
     assert "invalid choice: 'bogus'" in err
     listed = err.split("choose from", 1)[1]
-    for name in ("status", "create", "verify", "repair", "remove", "purge", "init", "migrate", "about"):
+    for name in ("status", "archive", "verify", "repair", "remove", "purge", "init", "migrate", "about"):
         assert name in listed
     for old in OLD_NAMES:
         assert ("'%s'" % old) not in listed, old
@@ -457,7 +457,7 @@ def test_t6_choose_from_list_has_no_old_names(capsys):
 def test_t6_delete_raw_option_is_gone(env):
     make(env)
     with pytest.raises(SystemExit) as exc:
-        bk(env, "create", "--delete-raw", "--yes")
+        bk(env, "archive", "--delete-raw", "--yes")
     assert exc.value.code == 2
 
 
@@ -469,8 +469,8 @@ def test_t7_create_skips_existing_archive(env, caplog):
     st = z.stat()
     b = sha(z)
     with caplog.at_level(logging.INFO):
-        assert bk(env, "create", "S1") == 0
-        assert bk(env, "create") == 0
+        assert bk(env, "archive", "S1") == 0
+        assert bk(env, "archive") == 0
     assert "skipped: archive exists" in caplog.text
     assert sha(z) == b and z.stat().st_mtime_ns == st.st_mtime_ns
 
@@ -742,8 +742,8 @@ def test_readme_matches_the_command_set():
     backup = subparsers.choices["backup"]
     sub = next(a for a in backup._actions if a.__class__.__name__ == "_SubParsersAction")
     registered = set(sub.choices)
-    main_cmds = {"status", "create", "verify", "repair", "remove", "purge", "init", "migrate", "about"}
-    assert registered == main_cmds
+    main_cmds = {"status", "archive", "verify", "repair", "remove", "purge", "init", "migrate", "about"}
+    assert registered == main_cmds | {"create"}
     assert not hasattr(plugin, "REMOVED_COMMANDS")
     readme = (SRC.parents[1] / "README.md").read_text(encoding="utf-8")
     table = readme.split("## Commands", 1)[1].split("###", 1)[0]
@@ -759,7 +759,7 @@ def test_help_lists_the_new_commands(capsys):
     with pytest.raises(SystemExit):
         main(["backup", "--help"])
     out = capsys.readouterr().out
-    for name in ("status", "create", "verify", "repair", "remove", "purge", "init", "migrate", "about"):
+    for name in ("status", "archive", "verify", "repair", "remove", "purge", "init", "migrate", "about"):
         assert name in out
     assert "never deletes raw" in out
 
@@ -781,3 +781,58 @@ def test_help_does_not_show_removed_names_or_suppress(capsys):
     with pytest.raises(SystemExit) as exc:
         main(["backup", "run"])
     assert exc.value.code == 2
+
+
+# --- 0.4.0: `create` renamed to `archive`, `create` kept as a hidden deprecated alias ---------
+
+DEPRECATION = "brkraw backup: 'create' is renamed to 'archive'; 'create' will be removed in a future release."
+
+
+def _fixture_result(env, cmd):
+    make(env, "S1")
+    rc = bk(env, cmd, "S1")
+    reg = registry(env)
+    return rc, (env.arc / "S1.zip").is_file(), reg["datasets"]["S1"]["backup"]["by"] if "datasets" in reg else "create"
+
+
+def test_alias_and_archive_give_the_same_result(tmp_path, monkeypatch, capsys):
+    results = {}
+    for cmd in ("archive", "create"):
+        sub = tmp_path / cmd
+        sub.mkdir()
+        monkeypatch.setenv("BRKRAW_CONFIG_HOME", str(sub / "config"))
+        raw, arc = sub / "raw", sub / "archive"
+        raw.mkdir()
+        arc.mkdir()
+        e = SimpleNamespace(tmp=sub, raw=raw, arc=arc, cfg=sub / "config")
+        rc, has_zip, _reg = _fixture_result(e, cmd)
+        err = capsys.readouterr().err
+        results[cmd] = (rc, has_zip, err.count(DEPRECATION))
+    assert results["archive"] == (0, True, 0)
+    assert results["create"] == (0, True, 1)
+
+
+def test_alias_prints_deprecation_on_every_run_and_keeps_exit_codes(env, capsys):
+    make(env, "S1")
+    assert bk(env, "create", "S1") == 0
+    assert capsys.readouterr().err.count(DEPRECATION) == 1
+    assert bk(env, "create", "NOPE") == 2
+    assert capsys.readouterr().err.count(DEPRECATION) == 1
+    assert bk(env, "archive", "NOPE") == 2
+    assert DEPRECATION not in capsys.readouterr().err
+
+
+def test_help_lists_archive_and_hides_create(capsys):
+    import re
+    with pytest.raises(SystemExit):
+        main(["backup", "--help"])
+    out = capsys.readouterr().out
+    assert re.search(r"^\s+archive\s", out, re.M)
+    assert not re.search(r"^\s+create(\s|$)", out, re.M)
+
+
+def test_dry_run_message_says_archive(env, caplog):
+    make(env, "S1")
+    with caplog.at_level(logging.INFO):
+        assert bk(env, "archive", "S1", "--dry-run") == 0
+    assert "would archive" in caplog.text and "would create" not in caplog.text

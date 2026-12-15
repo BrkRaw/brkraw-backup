@@ -73,7 +73,7 @@ def state(root):
 
 def made(env, key="S1"):
     F.make_study(env.raw, key)
-    assert bk(env, "create", key) == 0
+    assert bk(env, "archive", key) == 0
     return env.raw / key, env.arc / ("%s.zip" % key)
 
 
@@ -361,11 +361,11 @@ def test_create_skips_a_folder_without_subject_with_a_warning(env, caplog):
     (env.raw / "NOSUBJECT").mkdir()
     (env.raw / "NOSUBJECT" / "file.txt").write_text("x")
     with caplog.at_level(logging.WARNING):
-        assert bk(env, "create") == 0
+        assert bk(env, "archive") == 0
     assert (env.arc / "GOOD.zip").is_file() and not (env.arc / "NOSUBJECT.zip").exists()
     assert "NOSUBJECT" in caplog.text and "not_a_dataset" in caplog.text
     # naming it explicitly does not archive it either
-    assert bk(env, "create", "NOSUBJECT") == 0
+    assert bk(env, "archive", "NOSUBJECT") == 0
     assert not (env.arc / "NOSUBJECT.zip").exists()
     assert bk(env, "status", "--scan") == 0
     assert row(env, "NOSUBJECT").next == "FIX:not_a_dataset"
@@ -458,7 +458,7 @@ def test_read_only_commands_write_nothing(env):
     assert bk(env, "status", "--issues") == 0
     assert bk(env, "status", "--scan", "--dry-run") == 0
     assert bk(env, "verify", "ALPHA", "--level", "content", "--dry-run") == 0
-    assert bk(env, "create", "--dry-run") == 0
+    assert bk(env, "archive", "--dry-run") == 0
     assert state(env.tmp) == before
 
 
