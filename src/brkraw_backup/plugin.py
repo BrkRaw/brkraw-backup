@@ -4,6 +4,7 @@ import argparse
 import copy
 import functools
 import logging
+import os
 import sys
 import time
 import shutil
@@ -31,6 +32,7 @@ from .fingerprint import raw_fingerprint
 from .verify import LEVELS, verify_archive
 
 CONFIG_BWLIMIT_KEY = "bwlimit_mbps"
+CONFIG_STAGING_KEY = "staging"
 
 logger = logging.getLogger("brkraw")
 
@@ -318,7 +320,8 @@ def _add_write_args(parser: argparse.ArgumentParser) -> None:
     g.add_argument(
         "--staging", metavar="DIR",
         help="Local folder where the zip is built and verified before one copy to the archive folder "
-             "(default: $%s, else the system temp folder). Needs free space for the raw folder." % actions.STAGING_ENV,
+             "(order: this option, then $%s, then config backup.staging, then the system temp folder). "
+             "Needs free space for the raw folder." % actions.STAGING_ENV,
     )
     lim = g.add_mutually_exclusive_group()
     lim.add_argument(
@@ -355,12 +358,40 @@ def _config_limit(root: Optional[str]) -> Optional[float]:
     return actions.mbps_to_mb(actions.check_mbps(value, "backup." + CONFIG_BWLIMIT_KEY))
 
 
+def _config_staging(root: Optional[str]) -> Optional[str]:
+    """backup.staging of the config (None when not set); ValueError naming the setting when invalid."""
+    cfg = config_core.resolve_config(root=root)
+    backup_cfg = cfg.get("backup") if isinstance(cfg, dict) else None
+    if not isinstance(backup_cfg, dict) or CONFIG_STAGING_KEY not in backup_cfg:
+        return None
+    value = backup_cfg.get(CONFIG_STAGING_KEY)
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("backup.%s must be a non-empty folder path (string), not %r" % (CONFIG_STAGING_KEY, value))
+    return value
+
+
+def _resolve_staging(args: argparse.Namespace) -> "tuple[Optional[Path], str]":
+    """Staging folder and its source: command line > environment > config backup.staging > system temp."""
+    cli = getattr(args, "staging", None)
+    cfg_value = _config_staging(getattr(args, "root", None))  # validated even when overridden
+    if cli:
+        return Path(cli), "command line"
+    env_value = os.environ.get(actions.STAGING_ENV)
+    if env_value:
+        return Path(env_value), "environment"
+    if cfg_value:
+        return Path(cfg_value).expanduser(), "config"
+    return None, "default"
+
+
 def _write_options(args: argparse.Namespace) -> "actions.WriteOptions":
     """Options of this run. The limit: command line (zero included) > config backup.bwlimit_mbps > default.
 
     Raises ValueError (naming the setting) for a bad config value; call before anything is written.
     """
-    staging = getattr(args, "staging", None)
+    staging, staging_source = _resolve_staging(args)
     cli_mb = getattr(args, "bwlimit", None)
     cli_mbps = getattr(args, "bwlimit_mbps", None)
     if cli_mb is not None and cli_mbps is not None:
@@ -376,7 +407,8 @@ def _write_options(args: argparse.Namespace) -> "actions.WriteOptions":
         else:
             limit, source = actions.DEFAULT_BWLIMIT, "default"
     return actions.WriteOptions(
-        staging=Path(staging) if staging else None,
+        staging=staging,
+        staging_source=staging_source,
         bwlimit=limit,
         source=source,
         compresslevel=int(getattr(args, "compresslevel", actions.DEFAULT_COMPRESSLEVEL)),
@@ -394,6 +426,9 @@ def _rate_text(mb: float) -> str:
 def _announce_limit(options: "actions.WriteOptions", args: argparse.Namespace) -> None:
     """One stderr line per run (also for a dry run): the effective rate and where it came from."""
     prefix = "Dry run: " if getattr(args, "dry_run", False) else ""
+    sdir = actions.staging_dir(options)
+    print("%sStaging folder: %s, set by %s (--staging DIR, $%s or config backup.staging)."
+          % (prefix, sdir, options.staging_source, actions.STAGING_ENV), file=sys.stderr)
     hint = ("--bwlimit 0 or --bwlimit-mbps 0 = unlimited; the config setting is backup.bwlimit_mbps")
     if float(options.bwlimit or 0) > 0:
         print("%sCopy to the archive folder is limited to %s, set by %s (%s)."
@@ -1035,6 +1070,11 @@ def cmd_about(args: argparse.Namespace) -> int:
     except ValueError as exc:
         shown = "invalid (%s)" % exc
     logger.info("config backup.%s: %s", CONFIG_BWLIMIT_KEY, shown)
+    try:
+        shown_staging = _config_staging(getattr(args, "root", None)) or "-"
+    except ValueError as exc:
+        shown_staging = "invalid (%s)" % exc
+    logger.info("config backup.%s: %s", CONFIG_STAGING_KEY, shown_staging)
     return 0
 
 

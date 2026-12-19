@@ -168,7 +168,7 @@ or an unreadable file fails that KEY with `unreadable_raw_file:<relpath>`.
 
 When the archive folder is on a network drive, `archive` (and `repair`, which also writes a new archive) does not build the zip on the drive. Each KEY goes through these steps:
 
-1. Staging. The zip is built in a local staging folder: `--staging DIR`, else the environment variable `BRKRAW_BACKUP_STAGING`, else the system temp folder. Before writing, the free space there is checked against the raw folder size; if it is too small that KEY fails with a clear message and nothing is written (there is no fallback to writing on the drive). The staging file is always removed, also after an error or Ctrl-C.
+1. Staging. The zip is built in a local staging folder: `--staging DIR`, else the environment variable `BRKRAW_BACKUP_STAGING`, else the config setting `backup.staging`, else the system temp folder. Before writing, the free space there is checked against the raw folder size; if it is too small that KEY fails with a clear message and nothing is written (there is no fallback to writing on the drive). The staging file is always removed, also after an error or Ctrl-C.
 2. Local content check. The staging zip is checked at `content` level against the raw folder. A failed check leaves nothing on the network.
 3. One sequential copy to `<KEY>.zip.partial` in the archive folder (paced by default, see "Bandwidth limit" below), then it is put in place as `<KEY>.zip`. An existing archive is never overwritten.
 4. Remote check of the copy, `--remote-verify light|full` (default `light`). `light` compares the file size and the zip directory (members, sizes, CRCs) with the checked staging zip; it reads only the end of the file. `full` reads the copy back once and compares its sha256 with the one computed while copying. The registry check record stores what was done (local content check plus remote light or full), so `status` stays truthful.
@@ -177,7 +177,7 @@ Options (on `archive` and `repair`):
 
 | Option | Meaning | Default |
 | --- | --- | --- |
-| `--staging DIR` | Local folder for building and checking the zip. Needs free space for the raw folder. | `$BRKRAW_BACKUP_STAGING`, else system temp |
+| `--staging DIR` | Local folder for building and checking the zip. Needs free space for the raw folder. | `$BRKRAW_BACKUP_STAGING`, else config `backup.staging`, else system temp |
 | `--remote-verify light\|full` | Check of the copy in the archive folder. | `light` |
 | `--bwlimit MB/S` | Limit the copy to the archive folder to this many MB/s (1 MB = 2**20 bytes; 0 = unlimited). | `5` |
 | `--bwlimit-mbps N` | The same limit in decimal megabits per second (N * 1,000,000 / 8 bytes/s). Cannot be combined with `--bwlimit`. 0 = unlimited. | from config, else 5 MB/s |
@@ -201,7 +201,10 @@ Since 0.4.1 the copy to the archive folder is limited to 5 MB/s (about 42 Mbps) 
 ```yaml
 backup:
   bwlimit_mbps: 40
+  staging: ~/brkraw-staging
 ```
+
+- Staging setting: `backup.staging` is a folder path (a string; `~` is expanded). Order: `--staging DIR`, then `BRKRAW_BACKUP_STAGING`, then the config, then the system temp folder. A value that is not a non-empty string is refused with the setting's name. The notice and `--dry-run` show the staging folder and its source. `init` and the save-paths prompt keep it, and `about` shows it.
 
 - Order: command line (an explicit 0 included) beats the config setting, which beats the built-in 5 MB/s. A command-line `--bwlimit 0` therefore lifts a limit set in the config for one run.
 - Notice: `archive` and `repair` print the rate in use once per run (not once per KEY), in MB/s and Mbps, with its source (command line, config or default), or "unlimited". `--dry-run` prints the same line.

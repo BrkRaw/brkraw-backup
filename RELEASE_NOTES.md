@@ -9,6 +9,7 @@ Default bandwidth limit for archive writes.
 - New: config setting `backup.bwlimit_mbps`. Order: command line (zero included), then config, then the 5 MB/s default.
 - New: the notice of the run and `--dry-run` show the rate in MB/s and Mbps and its source; a transfer summary (totals only) is printed after a run that sent data.
 - The limit also applies to `--remote-verify full` and to the trash copy of `repair` on drives without hard links. The `verify` command is not limited.
+- New: config setting `backup.staging` for the staging folder. Order: `--staging`, `BRKRAW_BACKUP_STAGING`, config, system temp folder.
 - Archive bytes, checks, exit codes and the registry format are unchanged.
 
 # Release v0.4.0

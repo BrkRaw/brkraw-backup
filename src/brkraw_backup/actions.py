@@ -343,6 +343,7 @@ class WriteOptions:
     staging: Optional[Path] = None
     bwlimit: float = DEFAULT_BWLIMIT
     pacer: Optional["Pacer"] = field(default=None, repr=False, compare=False)
+    staging_source: str = "default"  # where the staging folder came from: 'command line', 'environment', 'config' or 'default'
     source: str = "default"  # where bwlimit came from: 'command line', 'config' or 'default'
     stats: "TransferStats" = field(default_factory=lambda: TransferStats(), repr=False, compare=False)
     compresslevel: int = DEFAULT_COMPRESSLEVEL
@@ -542,7 +543,7 @@ def stage_verify_copy(
     if free < raw_bytes:
         raise StagingSpaceError(
             "not enough free space in the staging folder %s (need %d bytes, %d free); nothing was written; "
-            "use --staging DIR or %s" % (sdir, raw_bytes, free, STAGING_ENV)
+            "use --staging DIR, %s or the config setting backup.staging" % (sdir, raw_bytes, free, STAGING_ENV)
         )
     with tempfile.TemporaryDirectory(prefix="brkraw-backup-", dir=str(sdir)) as tmp:
         staged = Path(tmp) / ("%s.zip" % key)

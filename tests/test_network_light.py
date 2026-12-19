@@ -958,3 +958,118 @@ def test_remove_does_not_read_or_check_the_limit(env, monkeypatch):
     # archive and repair still refuse the bad setting
     assert bk(env, "repair", "S2", "--staging", env.stage) == 2
     assert bk(env, "archive", "S1", "--staging", env.stage) == 2
+
+
+
+# --- WI-0602: backup.staging -----------------------------------------------------------------
+
+def test_staging_each_source_and_default(env, monkeypatch):
+    import tempfile
+    o = plugin._write_options(ns(env))
+    assert o.staging is None and o.staging_source == "default"
+    assert actions.staging_dir(o) == Path(tempfile.gettempdir())
+    set_cfg(env, staging=str(env.tmp / "fromcfg"))
+    o = plugin._write_options(ns(env))
+    assert (o.staging, o.staging_source) == (env.tmp / "fromcfg", "config")
+    monkeypatch.setenv(actions.STAGING_ENV, str(env.tmp / "fromenv"))
+    o = plugin._write_options(ns(env))
+    assert (o.staging, o.staging_source) == (env.tmp / "fromenv", "environment")
+    o = plugin._write_options(ns(env, staging=str(env.tmp / "fromcli")))
+    assert (o.staging, o.staging_source) == (env.tmp / "fromcli", "command line")
+
+
+def test_staging_config_expands_tilde(env, monkeypatch):
+    monkeypatch.setenv("HOME", str(env.tmp))
+    set_cfg(env, staging="~/stg")
+    o = plugin._write_options(ns(env))
+    assert o.staging == Path(os.path.expanduser("~/stg")) and o.staging_source == "config"
+
+
+def test_staging_order_between_sources(env, monkeypatch):
+    set_cfg(env, staging=str(env.tmp / "cfg"))
+    monkeypatch.setenv(actions.STAGING_ENV, str(env.tmp / "env"))
+    assert plugin._write_options(ns(env, staging=str(env.tmp / "cli"))).staging_source == "command line"
+    assert plugin._write_options(ns(env)).staging_source == "environment"
+    monkeypatch.delenv(actions.STAGING_ENV)
+    assert plugin._write_options(ns(env)).staging_source == "config"
+
+
+@pytest.mark.parametrize("bad", [5, "", "   ", ["x"], True])
+def test_invalid_config_staging_is_refused_with_the_setting_name(env, caplog, bad):
+    set_cfg(env, staging=bad)
+    F.make_study(env.raw, "S1")
+    with caplog.at_level(logging.ERROR):
+        assert bk(env, "archive", "S1") == 2
+    assert "backup.staging" in caplog.text
+    assert leftovers(env.arc) == []
+    with pytest.raises(ValueError, match="backup.staging"):
+        plugin._write_options(ns(env))
+
+
+def test_config_staging_is_used_by_archive_and_create(env, monkeypatch):
+    set_cfg(env, staging=str(env.stage / "cfgdir"))
+    F.make_study(env.raw, "S1")
+    seen = []
+    real = actions.staging_dir
+    monkeypatch.setattr(actions, "staging_dir", lambda o=None: (seen.append(real(o)), real(o))[1])
+    assert bk(env, "archive", "S1") == 0
+    F.make_study(env.raw, "S2")
+    assert bk(env, "create", "S2") == 0
+    assert seen and all(p == env.stage / "cfgdir" for p in seen)
+    assert leftovers(env.stage / "cfgdir") == []
+
+
+def test_notice_and_dry_run_name_folder_and_source(env, capsys):
+    set_cfg(env, staging=str(env.stage))
+    F.make_study(env.raw, "S1")
+    assert bk(env, "archive", "S1") == 0
+    err = capsys.readouterr().err
+    assert "Staging folder: %s, set by config" % env.stage in err
+    F.make_study(env.raw, "S2")
+    assert bk(env, "archive", "S2", "--dry-run", "--staging", env.tmp / "x") == 0
+    err = capsys.readouterr().err
+    assert "Dry run: Staging folder: %s, set by command line" % (env.tmp / "x") in err
+
+
+def test_config_staging_without_space_fails_the_key_and_cleans(env, monkeypatch):
+    set_cfg(env, staging=str(env.stage))
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: SimpleNamespace(total=10, used=10, free=1))
+    res = actions.create_one(target(env, "S3"), env.arc, noop_record, dry_run=False,
+                             options=plugin._write_options(ns(env)))
+    assert not res.ok and "backup.staging" in res.message
+    assert leftovers(env.arc) == []
+    assert leftovers(env.stage) == []
+
+
+def test_config_staging_is_removed_after_an_error(env, monkeypatch):
+    set_cfg(env, staging=str(env.stage))
+    t = target(env)
+
+    def boom(*a, **k):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(actions, "_copy_paced", boom)
+    with pytest.raises(KeyboardInterrupt):
+        actions.create_one(t, env.arc, noop_record, dry_run=False, options=plugin._write_options(ns(env)))
+    assert leftovers(env.stage) == []
+
+
+def test_init_keeps_staging_and_about_shows_it(env, caplog):
+    set_cfg(env, staging=str(env.stage))
+    assert main(["backup", "init", str(env.raw), str(env.arc), "--root", str(env.cfg), "--force"]) == 0
+    assert config_core.load_config(root=str(env.cfg))["backup"]["staging"] == str(env.stage)
+    with caplog.at_level(logging.INFO):
+        assert main(["backup", "about", "--root", str(env.cfg)]) == 0
+    assert "config backup.staging: %s" % env.stage in caplog.text
+    caplog.clear()
+    set_cfg(env, _reset=True)
+    with caplog.at_level(logging.INFO):
+        assert main(["backup", "about", "--root", str(env.cfg)]) == 0
+    assert "config backup.staging: -" in caplog.text
+
+
+def test_staging_help_names_the_order(capsys):
+    with pytest.raises(SystemExit):
+        main(["backup", "archive", "--help"])
+    out = " ".join(capsys.readouterr().out.split())
+    assert "backup.staging" in out and "system temp folder" in out
