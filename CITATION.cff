@@ -3,7 +3,7 @@ message: "If you use this software, please cite it as below."
 title: "brkraw-backup: Backup and archive plugin for BrkRaw"
 type: software
 version: "0.4.1"
-date-released: 2026-12-15
+date-released: 2026-12-19
 authors:
   - family-names: Lee
     given-names: Sung-Ho

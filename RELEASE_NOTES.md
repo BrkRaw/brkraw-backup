@@ -1,6 +1,6 @@
 # Release v0.4.1
 
-Date: 2026-12-15
+Date: 2026-12-19
 
 Default bandwidth limit for archive writes.
 
