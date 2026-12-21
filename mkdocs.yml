@@ -7,5 +7,6 @@ theme:
   name: material
 nav:
   - Home: index.md
+  - Interface for programs: interface.md
   - Developer:
       - Releasing: dev/releasing.md

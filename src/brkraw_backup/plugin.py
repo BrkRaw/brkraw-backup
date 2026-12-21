@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import copy
 import functools
+import json
 import logging
 import os
 import sys
@@ -23,6 +24,7 @@ from .core import (
     migrate_legacy_cache_to_registry,
     read_registry_json,
     render_status_table,
+    status_document,
     save_registry,
     scan_datasets,
     update_registry,
@@ -550,8 +552,28 @@ def _guard(fn: Callable[[argparse.Namespace], int]) -> Callable[[argparse.Namesp
     return wrapper
 
 
+def _status_json(args: argparse.Namespace) -> int:
+    """`status --json`: one JSON document on stdout; reads only, writes nothing."""
+    if args.scan:
+        logger.error("--json cannot be combined with --scan (a scan writes the registry); run --scan first, then --json.")
+        return 2
+    try:
+        _, archive_root = _paths(args, need_raw=False)
+    except ValueError as exc:
+        logger.error("%s", exc)
+        return 2
+    registry = load_registry(archive_root / args.registry)
+    doc = status_document(
+        registry, layout.list_journals(archive_root), layout.partial_files(archive_root), keys=args.keys or None,
+    )
+    print(json.dumps(doc, indent=2, sort_keys=True))
+    return 0
+
+
 @_guard
 def cmd_status(args: argparse.Namespace) -> int:
+    if getattr(args, "json", False):
+        return _status_json(args)
     _banner()
     try:
         raw_root, archive_root = _paths(args, need_raw=bool(args.scan))
@@ -1110,6 +1132,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[na
     st.add_argument("keys", nargs="*", metavar="KEY", help="Only these datasets.")
     _add_path_args(st)
     st.add_argument("--scan", action="store_true", help="Look at the raw and archive folders again and update the registry.")
+    st.add_argument("--json", action="store_true", help="Print one JSON document (read-only, writes nothing; not with --scan).")
     st.add_argument("--issues", action="store_true", help="Show only datasets with NEXT = FIX or LOST (and the problem).")
     st.add_argument("--status", help="Filter by what to do next (comma-separated): %s." % ", ".join(model.NEXT_TOKENS))
     st.set_defaults(func=cmd_status, parser=st)
