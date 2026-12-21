@@ -1,3 +1,14 @@
+# Release v0.4.2
+
+Date: unreleased
+
+Read-only status for programs, and the archive sha256 in the check record.
+
+- New: `status --json` prints one JSON document with, per KEY, `where`, `proof`, `checked_at`, `issues`, `archive_path`, `archive_bytes` and `archive_mtime_ns`. It writes nothing and works on a read-only mount of the archive folder. It cannot be combined with `--scan`. PROOF comes from the same code as the text table.
+- New: with `--remote-verify full`, the sha256 of the archive (already computed during the copy) is recorded as the optional `sha256` field of the check record.
+- New: `docs/interface.md` documents the JSON schema, the registry replace in one step (temporary file, then `os.replace`: a reader sees the old or the new file, never half) and that registry format version 2 is stable for readers.
+- Existing commands, exit codes and registry format version 2 files are unchanged; no migration is needed.
+
 # Release v0.4.1
 
 Date: 2026-12-19

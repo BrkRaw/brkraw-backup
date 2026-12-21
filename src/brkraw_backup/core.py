@@ -316,6 +316,47 @@ def build_rows(
     return rows
 
 
+STATUS_JSON_SCHEMA_VERSION = 1
+
+
+def status_document(
+    registry: Mapping[str, Any],
+    journals: Mapping[str, Mapping[str, Any]],
+    partials: Iterable[str],
+    keys: Optional[Iterable[str]] = None,
+) -> Dict[str, Any]:
+    """Read-only machine-readable status: WHERE and PROOF come from the same code as the text table."""
+    datasets = registry.get("datasets")
+    if not isinstance(datasets, Mapping):
+        datasets = {}
+    wanted = set(keys) if keys else None
+    out_rows: Dict[str, Any] = {}
+    for row in build_rows(registry, journals, partials):
+        if wanted is not None and row.key not in wanted:
+            continue
+        entry = datasets.get(row.key)
+        arc = entry.get("archive") if isinstance(entry, Mapping) else None
+        arc = arc if isinstance(arc, Mapping) else {}
+        paths = arc.get("paths") or []
+        present = bool(arc.get("present")) and bool(paths)
+        st = row.state
+        out_rows[row.key] = {
+            "where": st.where,
+            "proof": st.proof,
+            "checked_at": st.checked_at,
+            "issues": list(st.issues),
+            "archive_path": str(paths[0]) if present else None,
+            "archive_bytes": arc.get("bytes") if present else None,
+            "archive_mtime_ns": arc.get("mtime_ns") if present else None,
+        }
+    return {
+        "schema_version": STATUS_JSON_SCHEMA_VERSION,
+        "registry_version": model.REGISTRY_VERSION,
+        "last_scan": registry.get("last_scan"),
+        "datasets": out_rows,
+    }
+
+
 def _format_bytes(value: Optional[int]) -> str:
     if value is None:
         return "-"

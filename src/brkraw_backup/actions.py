@@ -569,6 +569,8 @@ def stage_verify_copy(
             return VerifyResult(ok=False, level="content", reasons=[bad], checked_at=res.checked_at)
         res.details["staged"] = True
         res.details["remote_verify"] = opts.remote_verify
+        if opts.remote_verify == "full":
+            res.details["sha256"] = digest  # the copy matched this digest (checked in _remote_problem)
         return res
 
 
@@ -614,6 +616,8 @@ def _note_backup(
     if res.details.get("staged"):
         check["local"] = "content"
         check["remote"] = res.details.get("remote_verify")
+        if res.details.get("sha256"):
+            check["sha256"] = res.details["sha256"]
     model.record_check(entry, check)
     model.record_backup(entry, str(archive), by, **fields)
     model.reset_issues(entry)
