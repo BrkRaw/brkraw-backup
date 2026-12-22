@@ -1,6 +1,6 @@
 # Release v0.4.2
 
-Date: unreleased
+Date: 2026-12-22
 
 Read-only status for programs, and the archive sha256 in the check record.
 
