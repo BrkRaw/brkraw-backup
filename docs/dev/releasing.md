@@ -16,6 +16,9 @@ reference flow (see `docs/dev/releasing.md` in brkraw).
 3. `release.yml` runs by `workflow_dispatch` and the merge trigger only, never
    on a plain push or tag push. It creates the bare tag `X.Y.Z` or `X.Y.ZrcN`
    (no `v` prefix) and a GitHub Release, marked prerelease for a/b/rc versions.
+   The text of the release page is the section `# Release vX.Y.Z` of that
+   version from `RELEASE_NOTES.md`, followed by a link to the full file; when
+   the section is missing, the release stops before the page is made.
 4. `publish.yml` publishes with PyPI trusted publishing (OIDC, no API tokens).
 5. Docs: `docs.yml` deploys to gh-pages only for a final release, never for a
    prerelease; `docs-check.yml` builds the docs on pull requests.

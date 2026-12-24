@@ -53,12 +53,17 @@ jobs:
           else
             echo "value=false" >> "$GITHUB_OUTPUT"
           fi
+      # Before the release: no section for the tag stops the job here.
+      - name: Extract the release notes of this version
+        env:
+          TAG: ${{ steps.tag.outputs.value }}
+        run: python3 scripts/release_notes_section.py --tag "$TAG" --output "$RUNNER_TEMP/release-notes.md"
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.tag.outputs.value }}
           name: ${{ steps.tag.outputs.value }}
-          generate_release_notes: true
+          body_path: ${{ runner.temp }}/release-notes.md
           prerelease: ${{ steps.prerelease.outputs.value }}
       - name: Trigger publish workflow
         env:
@@ -66,4 +71,5 @@ jobs:
         run: |
           target="${{ steps.prerelease.outputs.value == 'true' && 'testpypi' || 'pypi' }}"
           tag="${{ steps.tag.outputs.value }}"
-          gh workflow run publish.yml -f target="$target" -f tag="$tag"
+          # --ref: publish.yml runs with the workflow files of the tag, not of another branch.
+          gh workflow run publish.yml --ref "$tag" -f target="$target" -f tag="$tag"
